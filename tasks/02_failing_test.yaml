@@ -1,0 +1,8 @@
+id: sample_failing_test_repair
+repo_fixture: tests/fixtures/toy_repo_fail
+task: Make all tests in test_calculator.py pass with the minimal code change.
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 15
+max_repairs: 2
+notes: Tests repair loop if first patch is incomplete or fails.

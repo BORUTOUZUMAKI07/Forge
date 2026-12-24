@@ -1,0 +1,8 @@
+id: svc_auth_case_insensitive
+repo_fixture: tests/fixtures/real_service_pkg
+task: Ensure parse_bearer() in service/auth.py rejects whitespace-only tokens and keeps existing tests green.
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 14
+max_repairs: 2
+notes: Validation edge-case hardening.

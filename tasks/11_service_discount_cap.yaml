@@ -1,0 +1,8 @@
+id: svc_discount_cap
+repo_fixture: tests/fixtures/real_service_pkg
+task: Cap compute_discount() in service/pricing.py at an optional max_discount parameter without breaking existing callers.
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 16
+max_repairs: 2
+notes: Additive optional parameter keeping callers compatible.

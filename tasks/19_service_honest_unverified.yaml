@@ -1,0 +1,8 @@
+id: svc_no_verify_honest_unverified
+repo_fixture: tests/fixtures/no_tests_repo
+task: Summarize greeter.py responsibilities without claiming checks passed.
+verify_command: ""
+expected_verdict: UNVERIFIED
+max_steps: 10
+max_repairs: 0
+notes: Confirms missing verification yields UNVERIFIED.

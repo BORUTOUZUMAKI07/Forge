@@ -1,0 +1,8 @@
+id: svc_pagination_bounds
+repo_fixture: tests/fixtures/real_service_pkg
+task: Add unit tests confirming OrderStore.list_page() handles offset past end cleanly by returning an empty list.
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 14
+max_repairs: 2
+notes: Pagination boundary test authoring.

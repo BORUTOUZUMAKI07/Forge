@@ -1,0 +1,8 @@
+id: sample_missing_import
+repo_fixture: tests/fixtures/toy_repo_pass
+task: Ensure calculator.py defines a helper clamp(val, low, high) using math or builtins without breaking existing tests.
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 15
+max_repairs: 2
+notes: Evaluates small additive change and missing-import safety.

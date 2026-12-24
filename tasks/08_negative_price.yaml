@@ -1,0 +1,6 @@
+id: pkg_negative_price_guard
+repo_fixture: tests/fixtures/real_mini_pkg
+task: "In billing.py, raise ValueError if any price in cart_total is negative, and add a pytest.raises test in test_pkg.py."
+verify_command: "python -m pytest -q"
+expected_verdict: VERIFIED_PASS
+notes: "Input validation with test coverage."

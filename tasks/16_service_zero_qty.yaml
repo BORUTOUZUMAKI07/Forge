@@ -1,0 +1,8 @@
+id: svc_zero_qty_total
+repo_fixture: tests/fixtures/real_service_pkg
+task: Confirm subtotal() handles orders with zero items or zero qty cleanly and add a regression test.
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 14
+max_repairs: 2
+notes: Regression test for empty order subtotal.

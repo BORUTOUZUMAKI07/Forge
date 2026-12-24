@@ -1,0 +1,31 @@
+name: Release Package & Smoke Test
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-and-smoke:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Build wheel and sdist
+        run: uv build
+      - name: Smoke-test installed CLI wheel
+        run: |
+          uv tool install --force dist/*.whl
+          forge version
+          forge --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forge-dist-${{ matrix.os }}
+          path: dist/*

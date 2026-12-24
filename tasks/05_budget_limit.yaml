@@ -1,0 +1,8 @@
+id: sample_budget_limit
+repo_fixture: tests/fixtures/toy_repo_fail
+task: Exhaustively rewrite the entire calculator project with documentation.
+verify_command: python -m pytest -q
+expected_verdict: BUDGET_HIT
+max_steps: 2
+max_repairs: 0
+notes: Deliberately tight step budget to confirm honest BUDGET_HIT reporting.

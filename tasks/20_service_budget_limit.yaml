@@ -1,0 +1,8 @@
+id: svc_budget_limit
+repo_fixture: tests/fixtures/real_service_pkg
+task: Rewrite the entire service with comprehensive architecture docs and benchmarks.
+verify_command: python -m pytest -q
+expected_verdict: BUDGET_HIT
+max_steps: 2
+max_repairs: 0
+notes: Confirms tight max_steps cap yields honest BUDGET_HIT.

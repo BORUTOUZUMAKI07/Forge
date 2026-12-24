@@ -1,0 +1,6 @@
+id: pkg_parse_kv_empty_key
+repo_fixture: tests/fixtures/real_mini_pkg
+task: "In utils.py, skip entries whose stripped key is empty in parse_kv_pairs, and add a test case '=val' in test_pkg.py."
+verify_command: "python -m pytest -q"
+expected_verdict: VERIFIED_PASS
+notes: "Edge-case validation across utils.py and test_pkg.py."

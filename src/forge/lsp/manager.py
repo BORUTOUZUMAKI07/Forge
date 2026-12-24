@@ -1,0 +1,183 @@
+"""Live multi-language LSP session manager with explicit AST degraded fallback."""
+
+from __future__ import annotations
+
+import contextlib
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from forge.lsp.client import LSPClient
+
+_LANGUAGE_IDS: dict[str, str] = {
+    ".py": "python",
+    ".pyi": "python",
+    ".ts": "typescript",
+    ".tsx": "typescriptreact",
+    ".js": "javascript",
+    ".go": "go",
+    ".rs": "rust",
+}
+
+
+class LSPDiagnostic(BaseModel):
+    """Normalized diagnostic entry returned by a live LSP server."""
+
+    path: str
+    line: int
+    severity: int = 1  # 1=Error, 2=Warning, 3=Info, 4=Hint
+    message: str
+    source: str = "lsp"
+
+
+class LSPDiagnosticsReport(BaseModel):
+    """Result from querying diagnostics for a file or set of files."""
+
+    engine: str  # "lsp" | "ast_degraded" | "unavailable"
+    server: str = ""
+    diagnostics: list[LSPDiagnostic] = Field(default_factory=list)
+
+
+class LSPManager:
+    """Lazily manages per-language LSPClient sessions inside a workspace root."""
+
+    def __init__(self, repo_root: Path) -> None:
+        self.repo_root = repo_root.resolve()
+        self._clients: dict[str, LSPClient] = {}
+        self._doc_versions: dict[str, int] = {}
+        self._open_paths: dict[str, tuple[LSPClient, Path]] = {}
+
+    def _sync_document(self, client: LSPClient, full: Path, lang_id: str, text: str) -> None:
+        uri = full.as_uri()
+        if uri not in self._doc_versions:
+            self._doc_versions[uri] = 1
+            self._open_paths[uri] = (client, full)
+            client.did_open(full, lang_id, text)
+        else:
+            next_ver = self._doc_versions[uri] + 1
+            self._doc_versions[uri] = next_ver
+            client.did_change(full, next_ver, text)
+
+    def _get_or_start(self, suffix: str) -> LSPClient | None:
+        key = suffix.lower()
+        if key in self._clients:
+            return self._clients[key]
+        cmd = LSPClient.detect_server_for_suffix(key)
+        if cmd is None:
+            return None
+        client = LSPClient(cmd, root_path=self.repo_root)
+        try:
+            client.start()
+        except Exception:
+            client.close()
+            return None
+        self._clients[key] = client
+        return client
+
+    def get_diagnostics(self, rel_path: str, *, wait_seconds: float = 5.0) -> LSPDiagnosticsReport:
+        """Return live LSP diagnostics when available, else explicit AST degraded fallback."""
+        full = (self.repo_root / rel_path).resolve()
+        if not full.is_file():
+            return LSPDiagnosticsReport(engine="unavailable")
+        suffix = full.suffix.lower()
+        client = self._get_or_start(suffix)
+        if client is None:
+            if suffix in {".py", ".pyi"}:
+                try:
+                    source = full.read_text(encoding="utf-8", errors="replace")
+                    import ast
+
+                    ast.parse(source, filename=rel_path)
+                    return LSPDiagnosticsReport(engine="ast_degraded", diagnostics=[])
+                except SyntaxError as exc:
+                    return LSPDiagnosticsReport(
+                        engine="ast_degraded",
+                        diagnostics=[
+                            LSPDiagnostic(
+                                path=rel_path,
+                                line=int(exc.lineno or 1),
+                                severity=1,
+                                message=str(exc.msg),
+                                source="python-ast",
+                            )
+                        ],
+                    )
+                except OSError:
+                    return LSPDiagnosticsReport(engine="unavailable")
+            return LSPDiagnosticsReport(engine="unavailable")
+
+        lang_id = _LANGUAGE_IDS.get(suffix, "plaintext")
+        text = full.read_text(encoding="utf-8", errors="replace")
+        uri = full.as_uri()
+        since_ver = client.diagnostics_version(uri) if hasattr(client, "diagnostics_version") else 0
+        try:
+            self._sync_document(client, full, lang_id, text)
+            if hasattr(client, "wait_for_diagnostics"):
+                raw_diags = client.wait_for_diagnostics(
+                    uri, since_version=since_ver, timeout_seconds=wait_seconds
+                )
+            else:
+                with contextlib.suppress(Exception):
+                    client.document_symbols(full)
+                raw_diags = client.diagnostics.get(uri, [])
+        except Exception:
+            return LSPDiagnosticsReport(engine="unavailable", server=client.command[0])
+
+        parsed: list[LSPDiagnostic] = []
+        for entry in raw_diags:
+            rng = entry.get("range") or {}
+            start = rng.get("start") or {}
+            line = int(start.get("line", 0)) + 1
+            parsed.append(
+                LSPDiagnostic(
+                    path=rel_path,
+                    line=line,
+                    severity=int(entry.get("severity", 1)),
+                    message=str(entry.get("message", "")),
+                    source=str(entry.get("source") or client.command[0]),
+                )
+            )
+        return LSPDiagnosticsReport(engine="lsp", server=client.command[0], diagnostics=parsed)
+
+    def get_symbols(self, rel_path: str) -> dict[str, Any]:
+        """Return symbols via live LSP if running/available, else AST fallback labeled degraded."""
+        full = (self.repo_root / rel_path).resolve()
+        if not full.is_file():
+            return {"engine": "unavailable", "path": rel_path, "symbols": []}
+        suffix = full.suffix.lower()
+        client = self._get_or_start(suffix)
+        if client is not None:
+            lang_id = _LANGUAGE_IDS.get(suffix, "plaintext")
+            text = full.read_text(encoding="utf-8", errors="replace")
+            try:
+                self._sync_document(client, full, lang_id, text)
+                symbols = client.document_symbols(full)
+                return {
+                    "engine": "lsp",
+                    "server": client.command[0],
+                    "path": rel_path,
+                    "symbols": symbols,
+                }
+            except Exception:
+                pass
+        if suffix in {".py", ".pyi"}:
+            from forge.context.symbols import extract_python_symbols
+
+            text = full.read_text(encoding="utf-8", errors="replace")
+            return {
+                "engine": "ast_degraded",
+                **extract_python_symbols(text, rel_path=rel_path).model_dump(),
+            }
+        return {"engine": "unavailable", "path": rel_path, "symbols": []}
+
+    def close(self) -> None:
+        for client, path in self._open_paths.values():
+            with contextlib.suppress(Exception):
+                client.did_close(path)
+        self._open_paths.clear()
+        self._doc_versions.clear()
+        for client in self._clients.values():
+            with contextlib.suppress(Exception):
+                client.close()
+        self._clients.clear()

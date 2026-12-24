@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+dist/
+build/
+
+# Testing / tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local env & secrets
+.env
+.env.*
+!.env.example
+
+# Forge local runtime state
+.forge/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

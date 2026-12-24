@@ -1,0 +1,8 @@
+id: svc_store_delete
+repo_fixture: tests/fixtures/real_service_pkg
+task: Add a delete(order_id) method returning bool to OrderStore in service/store.py and add a unit test.
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 16
+max_repairs: 2
+notes: Multi-file change across implementation and tests.

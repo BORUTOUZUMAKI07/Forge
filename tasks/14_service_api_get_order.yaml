@@ -1,0 +1,8 @@
+id: svc_api_get_order
+repo_fixture: tests/fixtures/real_service_pkg
+task: Add get_order(order_id) to ServiceAPI in service/api.py delegating to self.store.get(order_id).
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 14
+max_repairs: 2
+notes: Small façade delegation update.

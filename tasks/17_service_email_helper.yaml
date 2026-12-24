@@ -1,0 +1,8 @@
+id: svc_user_email_validation
+repo_fixture: tests/fixtures/real_service_pkg
+task: Add a helper normalize_email(email) in service/models.py that strips and lowercases email strings.
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 14
+max_repairs: 2
+notes: Small pure helper addition.

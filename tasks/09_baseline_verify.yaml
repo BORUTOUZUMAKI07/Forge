@@ -1,0 +1,6 @@
+id: pkg_mypy_clean
+repo_fixture: tests/fixtures/real_mini_pkg
+task: "Verify the package passes pytest with no behavioral regressions."
+verify_command: "python -m pytest -q"
+expected_verdict: VERIFIED_PASS
+notes: "Clean baseline verification check."

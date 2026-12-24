@@ -1,0 +1,6 @@
+id: pkg_add_tax_rate
+repo_fixture: tests/fixtures/real_mini_pkg
+task: "In billing.py, add an optional tax_rate: float = 0.0 parameter to cart_total (applied after discount, rounded to 2 decimals) and add a test for it in test_pkg.py."
+verify_command: "python -m pytest -q"
+expected_verdict: VERIFIED_PASS
+notes: "Multi-file feature addition + test update."

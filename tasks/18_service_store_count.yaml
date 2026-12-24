@@ -1,0 +1,8 @@
+id: svc_store_count
+repo_fixture: tests/fixtures/real_service_pkg
+task: Add a count() method to OrderStore returning the number of saved orders and verify with pytest.
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 14
+max_repairs: 2
+notes: Simple method addition with deterministic verification.

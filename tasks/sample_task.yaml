@@ -1,0 +1,8 @@
+id: sample_bugfix_add
+repo_fixture: tests/fixtures/toy_repo_fail
+task: Fix the add() function in calculator.py so that it returns a + b instead of a - b.
+verify_command: python -m pytest -q
+expected_verdict: VERIFIED_PASS
+max_steps: 15
+max_repairs: 2
+notes: Simple single-line arithmetic bugfix on toy_repo_fail.

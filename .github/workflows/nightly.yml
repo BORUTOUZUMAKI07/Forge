@@ -1,0 +1,21 @@
+name: Nightly Security & Dependency Drift
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --extra dev
+      - name: Secret scan
+        run: python .github/scripts/check_secrets.py
+      - name: Dependency CVE audit
+        run: uv run pip-audit -l --skip-editable

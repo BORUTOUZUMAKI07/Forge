@@ -1,0 +1,342 @@
+"""Shell command execution tool guarded by command policy and approval prompts."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Iterable
+from typing import Any
+
+from forge.errors import CommandBlockedError
+from forge.safety.policy import evaluate_command_policy
+from forge.safety.redact import redact_text
+from forge.tools.base import Tool, ToolContext, tail_text
+from forge.types import CommandExecution, ToolMeta, ToolResult
+
+_SAFE_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "OS",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "VIRTUAL_ENV",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "UV_CACHE_DIR",
+)
+
+
+def build_sanitized_env(
+    *,
+    allow_keys: Iterable[str] | None = None,
+    include_pythonpath: bool = False,
+) -> dict[str, str]:
+    """Return a minimal subprocess environment without leaking secret-laden env vars."""
+    allowed = set(_SAFE_ENV_KEYS)
+    if include_pythonpath:
+        allowed.add("PYTHONPATH")
+    if allow_keys:
+        allowed.update(allow_keys)
+    env: dict[str, str] = {}
+    for key in allowed:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    # Prefer the running Python's environment (venv) so `python -m pytest` resolves
+    # consistently when forge is launched from a venv.
+    py_dir = os.path.dirname(sys.executable)
+    if py_dir:
+        cur_path = env.get("PATH", "")
+        parts = cur_path.split(os.pathsep) if cur_path else []
+        if py_dir not in parts:
+            env["PATH"] = os.pathsep.join([py_dir, *parts]) if parts else py_dir
+    # Enforce UTF-8 output consistently on Windows and POSIX.
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
+_SHELL_META_CHARS = ("&&", "||", ";", "|", ">", "<", "$", "`", "%", "^", "\n", "\r")
+_WINDOWS_BUILTINS: frozenset[str] = frozenset(
+    {
+        "assoc",
+        "call",
+        "cd",
+        "chdir",
+        "cls",
+        "copy",
+        "del",
+        "dir",
+        "echo",
+        "erase",
+        "exit",
+        "for",
+        "ftype",
+        "if",
+        "md",
+        "mkdir",
+        "move",
+        "path",
+        "popd",
+        "pushd",
+        "rd",
+        "ren",
+        "rename",
+        "rmdir",
+        "set",
+        "setlocal",
+        "start",
+        "type",
+        "ver",
+        "vol",
+        "where",
+    }
+)
+_POSIX_BUILTINS: frozenset[str] = frozenset(
+    {
+        ".",
+        "alias",
+        "bg",
+        "cd",
+        "command",
+        "echo",
+        "eval",
+        "exec",
+        "export",
+        "fg",
+        "hash",
+        "jobs",
+        "printf",
+        "pwd",
+        "read",
+        "set",
+        "source",
+        "test",
+        "trap",
+        "type",
+        "ulimit",
+        "umask",
+        "unalias",
+        "unset",
+    }
+)
+
+
+def _strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
+        return token[1:-1]
+    return token
+
+
+def _can_run_without_shell(command: str, env: dict[str, str]) -> list[str] | None:
+    """Parse simple single commands into argv so Popen can run with `shell=False`."""
+    stripped = command.strip()
+    if not stripped:
+        return None
+    if any(meta in stripped for meta in _SHELL_META_CHARS):
+        return None
+    try:
+        raw_argv = shlex.split(stripped, posix=(os.name != "nt"))
+    except ValueError:
+        return None
+    if not raw_argv:
+        return None
+    argv = [_strip_outer_quotes(tok) for tok in raw_argv] if os.name == "nt" else raw_argv
+    head = argv[0].lower() if os.name == "nt" else argv[0]
+    builtins = _WINDOWS_BUILTINS if os.name == "nt" else _POSIX_BUILTINS
+    if head in builtins:
+        return None
+    resolved = shutil.which(argv[0], path=env.get("PATH"))
+    if not resolved:
+        return None
+    if os.name == "nt" and resolved.lower().endswith((".bat", ".cmd")):
+        return None
+    argv[0] = resolved
+    return argv
+
+
+def _kill_process_tree(pid: int) -> None:
+    """Terminate a timed-out subprocess and its child processes on Windows and POSIX."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(pid)],
+            capture_output=True,
+            check=False,
+        )
+    else:
+        import signal
+
+        killpg = getattr(os, "killpg", None)
+        getpgid = getattr(os, "getpgid", None)
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        if callable(killpg) and callable(getpgid):
+            with contextlib.suppress(OSError):
+                killpg(getpgid(pid), sigkill)
+
+
+def run_subprocess_command(
+    command: str,
+    *,
+    cwd: str,
+    timeout_seconds: float,
+    max_output_chars: int,
+    env: dict[str, str] | None = None,
+    allow_env_keys: Iterable[str] | None = None,
+    include_pythonpath: bool = False,
+) -> CommandExecution:
+    """Run a shell command with a sanitized env and terminate the full tree on timeout."""
+    start = time.perf_counter()
+    timed_out = False
+    sub_env = (
+        env
+        if env is not None
+        else build_sanitized_env(
+            allow_keys=allow_env_keys,
+            include_pythonpath=include_pythonpath,
+        )
+    )
+    kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    direct_argv = _can_run_without_shell(command, sub_env)
+    proc = subprocess.Popen(
+        direct_argv if direct_argv is not None else command,
+        shell=(direct_argv is None),
+        cwd=cwd,
+        env=sub_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **kwargs,
+    )
+    try:
+        raw_out, raw_err = proc.communicate(timeout=timeout_seconds)
+        exit_code = proc.returncode if proc.returncode is not None else -1
+        stdout = redact_text(raw_out or "")
+        stderr = redact_text(raw_err or "")
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        exit_code = -1
+        _kill_process_tree(proc.pid)
+        try:
+            raw_out, raw_err = proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raw_out, raw_err = "", ""
+        stdout = redact_text(raw_out or "")
+        stderr = redact_text((raw_err or "") + f"\nCommand timed out after {timeout_seconds}s.")
+
+    duration_ms = int((time.perf_counter() - start) * 1000)
+    combined_raw = stdout + ("\n" + stderr if stderr else "")
+    stdout_tail, out_trunc = tail_text(stdout, max_output_chars)
+    stderr_tail, err_trunc = tail_text(stderr, max_output_chars)
+    combined_tail, comb_trunc = tail_text(combined_raw.strip(), max_output_chars)
+
+    return CommandExecution(
+        command=redact_text(command),
+        cwd=cwd,
+        exit_code=exit_code,
+        stdout_tail=stdout_tail,
+        stderr_tail=stderr_tail,
+        combined_tail=combined_tail,
+        duration_ms=duration_ms,
+        truncated=out_trunc or err_trunc or comb_trunc,
+        timed_out=timed_out,
+    )
+
+
+class RunCommandTool(Tool):
+    name = "run_command"
+    description = "Run a shell command inside the repository subject to SAFE/ASK/BLOCKED policy."
+    mutating = False  # Policy evaluates per command.
+
+    def input_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "cmd": {"type": "string"},
+                "cwd": {"type": "string", "default": "."},
+                "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600,
+                    "default": 120,
+                },
+            },
+            "required": ["cmd"],
+        }
+
+    def _execute(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+        command = str(args.get("cmd", "")).strip()
+        if not command:
+            return ToolResult(ok=False, error="cmd is required")
+        raw_cwd = str(args.get("cwd") or ".")
+        timeout = min(float(args.get("timeout_seconds") or 120), 600.0)
+
+        resolved_cwd = ctx.jail.resolve(raw_cwd, must_exist=True)
+        if not resolved_cwd.is_dir():
+            return ToolResult(ok=False, error=f"cwd is not a directory: {raw_cwd}")
+
+        decision = evaluate_command_policy(
+            command,
+            mode=ctx.mode,
+            allow_network_commands=ctx.config.allow_network_commands,
+            auto_approve_safe_commands=ctx.config.auto_approve_safe_commands,
+            explicit_approve_ask=ctx.explicit_approve_ask,
+            permissions=ctx.permissions,
+        )
+        if not decision.allowed:
+            raise CommandBlockedError(
+                f"Command blocked by policy ({decision.command_class.value}): {decision.reason}"
+            )
+        if decision.requires_approval and not ctx.approvals.approve_command(
+            command, decision.reason
+        ):
+            return ToolResult(
+                ok=False,
+                error=f"Command denied by user or non-interactive policy ({decision.reason}).",
+            )
+
+        if ctx.docker_sandbox is not None:
+            rel_cwd = ctx.jail.relative(resolved_cwd)
+            execution = ctx.docker_sandbox.run(
+                command,
+                workdir_rel=rel_cwd or ".",
+                timeout_seconds=timeout,
+                max_output_chars=ctx.max_output_chars,
+            )
+        else:
+            execution = run_subprocess_command(
+                command,
+                cwd=str(resolved_cwd),
+                timeout_seconds=timeout,
+                max_output_chars=ctx.max_output_chars,
+            )
+        return ToolResult(
+            ok=execution.exit_code == 0 and not execution.timed_out,
+            data=execution.model_dump(),
+            error=(
+                f"Command exited with code {execution.exit_code}"
+                if execution.exit_code != 0
+                else None
+            ),
+            meta=ToolMeta(truncated=execution.truncated),
+        )
