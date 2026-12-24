@@ -87,11 +87,12 @@ class ForgeConfig(BaseModel):
 
     # Storage / runtime options
     forge_dir: str = ".forge"
+    max_stored_sessions: int = Field(default=50, ge=0, le=10_000)
     response_cache_enabled: bool = False
     rollback_on_fail: bool = False
     rollback_clean_untracked: bool = False
     use_native_tools: bool = True
-    enable_prompt_caching: bool = False
+    enable_prompt_caching: bool = True
 
     @field_validator("forge_mode", mode="before")
     @classmethod
@@ -244,6 +245,7 @@ _ENV_KEY_MAP: dict[str, str] = {
     "ALLOW_NETWORK_COMMANDS": "allow_network_commands",
     "AUTO_APPROVE_SAFE_COMMANDS": "auto_approve_safe_commands",
     "FORGE_DIR": "forge_dir",
+    "MAX_STORED_SESSIONS": "max_stored_sessions",
     "RESPONSE_CACHE_ENABLED": "response_cache_enabled",
     "ROLLBACK_ON_FAIL": "rollback_on_fail",
     "ROLLBACK_CLEAN_UNTRACKED": "rollback_clean_untracked",

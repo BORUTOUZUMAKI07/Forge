@@ -244,6 +244,61 @@ def _load_or_exit(
 
 
 @app.command()
+def followup(
+    session_id: str = typer.Argument(..., help="Prior session ID to continue from."),
+    task: str = typer.Argument(..., help="Follow-up instruction to execute."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Target local git repository path."),
+    mode: str | None = typer.Option(None, "--mode", help="Execution mode: ask | edit | auto."),
+    verify: str | None = typer.Option(None, "--verify", help="Override verification command."),
+    max_steps: int | None = typer.Option(None, "--max-steps", help="Maximum agent steps."),
+    max_repairs: int | None = typer.Option(None, "--max-repairs", help="Maximum repair attempts."),
+    approve_ask: bool = typer.Option(
+        False, "--approve-ask", help="Allow ASK commands in auto mode."
+    ),
+) -> None:
+    """Run a multi-turn follow-up task seeded with a prior session's history and files."""
+    config = _load_or_exit(
+        overrides={
+            "forge_mode": mode,
+            "verify_command": verify,
+            "max_steps": max_steps,
+            "max_repairs": max_repairs,
+        }
+    )
+    repo_root = repo.resolve()
+    if not repo_root.is_dir():
+        console.print(f"[bold red]Repo directory not found:[/bold red] {repo_root}")
+        raise typer.Exit(code=5)
+    forge_dir = resolve_forge_dir(repo_root, config)
+    configure_logging(log_file=forge_dir / "forge.log")
+    effective_mode = RunMode(mode.lower()) if mode else config.forge_mode
+    runner = AgentRunner(
+        config=config,
+        repo_root=repo_root,
+        callbacks=_make_callbacks(),
+        approvals=ApprovalManager(interactive=(effective_mode != RunMode.AUTO)),
+        explicit_approve_ask=approve_ask,
+    )
+    try:
+        verdict = runner.continue_session(
+            session_id,
+            task,
+            mode=effective_mode,
+            verify_command=verify,
+        )
+    except (ConfigError, PolicyError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+        raise typer.Exit(code=5) from exc
+    except ForgeError as exc:
+        console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+        raise typer.Exit(code=exc.exit_code) from exc
+    finally:
+        runner.close()
+    _render_verdict(verdict)
+    raise typer.Exit(code=VERDICT_EXIT_CODES.get(verdict.status, 2))
+
+
+@app.command()
 def doctor(
     repo: Path = typer.Option(Path("."), "--repo", help="Repository path to check."),
     check_connectivity: bool = typer.Option(
@@ -435,6 +490,11 @@ def run(
         "--mcp-cmd",
         help="Optional local MCP stdio server command (e.g. 'python server.py') whose tools are mounted.",
     ),
+    continue_session: str | None = typer.Option(
+        None,
+        "--continue-session",
+        help="Seed this run with context, history, and touched files from a prior session ID.",
+    ),
 ) -> None:
     """Run the full Forge agent loop on a task inside a local repository."""
     config = _load_or_exit(
@@ -535,12 +595,29 @@ def run(
     try:
         if dash is not None:
             with dash:
-                verdict = runner.run(
-                    task,
-                    mode=effective_mode,
-                    verify_command=verify,
-                    rollback_on_fail=rollback_on_fail or config.rollback_on_fail,
-                )
+                if continue_session:
+                    verdict = runner.continue_session(
+                        continue_session,
+                        task,
+                        mode=effective_mode,
+                        verify_command=verify,
+                        rollback_on_fail=rollback_on_fail or config.rollback_on_fail,
+                    )
+                else:
+                    verdict = runner.run(
+                        task,
+                        mode=effective_mode,
+                        verify_command=verify,
+                        rollback_on_fail=rollback_on_fail or config.rollback_on_fail,
+                    )
+        elif continue_session:
+            verdict = runner.continue_session(
+                continue_session,
+                task,
+                mode=effective_mode,
+                verify_command=verify,
+                rollback_on_fail=rollback_on_fail or config.rollback_on_fail,
+            )
         else:
             verdict = runner.run(
                 task,

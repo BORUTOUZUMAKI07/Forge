@@ -201,6 +201,90 @@ class AgentRunner:
             },
         )
 
+    def _auto_prune_sessions(self) -> None:
+        """Best-effort auto-prune of oldest terminal sessions and their trace files."""
+        keep = self.config.max_stored_sessions
+        if keep <= 0:
+            return
+        try:
+            # Reserve one slot for the session about to be created so total <= keep.
+            removed_ids = self.store.prune_old_sessions(keep_latest=max(0, keep - 1))
+            for rid in removed_ids:
+                for suffix in (".jsonl", ".jsonl.1"):
+                    trace_file = self.trace_dir / f"{rid}{suffix}"
+                    with contextlib.suppress(OSError):
+                        trace_file.unlink(missing_ok=True)
+            if removed_ids:
+                self.callbacks.on_info(
+                    f"Auto-pruned {len(removed_ids)} old session(s) (keeping latest {keep})."
+                )
+        except Exception:
+            pass
+
+    def _load_followup_context(self, parent_session_id: str) -> tuple[list[str], list[str], str]:
+        """Load bounded prior session context (history, touched files, verify cmd) for follow-up."""
+        parent = self.store.get_session(parent_session_id)
+        if parent is None:
+            raise ConfigError(
+                f"Parent session not found: {parent_session_id}",
+                hint="Check the session ID with `forge sessions`.",
+            )
+        if Path(parent.repo_root).resolve() != self.repo_root:
+            raise ConfigError(
+                f"Parent session {parent_session_id} belongs to repo {parent.repo_root}, "
+                f"not {self.repo_root}.",
+                hint="Pass the matching --repo path for follow-up.",
+            )
+        verdict_rec = self.store.get_verdict(parent_session_id)
+        cp_art = self.store.get_latest_artifact(parent_session_id, "checkpoint")
+        touched: list[str] = []
+        prior_history: list[str] = []
+        if cp_art is not None:
+            try:
+                cp = json.loads(cp_art.content_json)
+                touched = list(cp.get("touched_files", []))[:25]
+                prior_history = [str(e) for e in cp.get("history_entries", [])[-12:]]
+            except (json.JSONDecodeError, TypeError):
+                pass
+        lines = [
+            f"FOLLOW-UP FROM SESSION {parent_session_id}",
+            f"PRIOR TASK: {redact_text(parent.task)[:400]}",
+        ]
+        if verdict_rec is not None:
+            lines.append(
+                f"PRIOR VERDICT: {verdict_rec.status} — {redact_text(verdict_rec.reason)[:300]}"
+            )
+        if touched:
+            lines.append("PRIOR TOUCHED FILES: " + ", ".join(touched))
+        lines.extend(prior_history)
+        return lines[-20:], touched, parent.verify_command
+
+    def continue_session(
+        self,
+        parent_session_id: str,
+        followup_task: str,
+        *,
+        mode: RunMode | None = None,
+        plan_only: bool = False,
+        verify_command: str | None = None,
+        session_id: str | None = None,
+        rollback_on_fail: bool | None = None,
+    ) -> FinalVerdict:
+        """Run a multi-turn follow-up task seeded with a prior session's history and files."""
+        seed_history, seed_touched, parent_verify = self._load_followup_context(parent_session_id)
+        return self.run(
+            followup_task,
+            mode=mode,
+            plan_only=plan_only,
+            verify_command=verify_command
+            if verify_command is not None
+            else (parent_verify or None),
+            session_id=session_id,
+            rollback_on_fail=rollback_on_fail,
+            _initial_history=seed_history,
+            _initial_touched=seed_touched,
+        )
+
     def run(
         self,
         task: str,
@@ -210,6 +294,8 @@ class AgentRunner:
         verify_command: str | None = None,
         session_id: str | None = None,
         rollback_on_fail: bool | None = None,
+        _initial_history: list[str] | None = None,
+        _initial_touched: list[str] | None = None,
     ) -> FinalVerdict:
         effective_mode = RunMode.ASK if plan_only else (mode or self.config.forge_mode)
         effective_verify = (
@@ -230,6 +316,7 @@ class AgentRunner:
                 self.callbacks.on_info(
                     f"Marked {orphaned} orphaned non-terminal session(s) as CANCELLED."
                 )
+            self._auto_prune_sessions()
             session = self.store.create_session(
                 repo_root=str(self.repo_root),
                 task=task,
@@ -251,10 +338,10 @@ class AgentRunner:
                 start_state=AgentState.INTAKE,
                 step_idx=0,
                 plan=[],
-                touched_files=[],
+                touched_files=list(_initial_touched or []),
                 commands_run=[],
                 latest_error="",
-                history_entries=[],
+                history_entries=list(_initial_history or []),
                 verification_status="UNVERIFIED",
                 rollback_on_fail=effective_rollback,
                 last_error_fp="",
@@ -651,6 +738,18 @@ class AgentRunner:
                             latest_error=latest_error,
                             touched_files=touched_files,
                         )
+                    if history_entries:
+                        prior_block = "## [PRIOR SESSION CONTEXT]\n" + "\n".join(
+                            redact_text(e) for e in history_entries[-12:]
+                        )
+                        if prior_block not in context_bundle.rendered_text:
+                            context_bundle = context_bundle.model_copy(
+                                update={
+                                    "rendered_text": (
+                                        prior_block + "\n\n" + context_bundle.rendered_text
+                                    )
+                                }
+                            )
                     plan_action, resp = generate_plan(
                         gateway,
                         task=task,
@@ -765,6 +864,18 @@ class AgentRunner:
                             latest_error=latest_error,
                             touched_files=touched_files,
                         )
+                    if history_entries:
+                        prior_block = "## [PRIOR SESSION CONTEXT]\n" + "\n".join(
+                            redact_text(e) for e in history_entries[-12:]
+                        )
+                        if prior_block not in context_bundle.rendered_text:
+                            context_bundle = context_bundle.model_copy(
+                                update={
+                                    "rendered_text": (
+                                        prior_block + "\n\n" + context_bundle.rendered_text
+                                    )
+                                }
+                            )
 
                     compacted = make_compacted()
                     moved_to_verify = False

@@ -64,6 +64,7 @@ class TUISessionController:
     permissions: PermissionEngine = field(init=False)
     tokens_used: int = 0
     active_model: str = ""
+    last_session_id: str = ""
     cancel_event: threading.Event | None = field(default=None, repr=False)
     on_approval: Callable[[ApprovalRequest], None] | None = field(default=None, repr=False)
     _approval_queues: dict[int, queue.Queue[str]] = field(default_factory=dict, repr=False)
@@ -222,6 +223,8 @@ class TUISessionController:
             return ("plan" if cmd == "/plan" else "run", arg, cmd == "/plan")
         if cmd == "/resume":
             return ("resume", arg, False)
+        if cmd == "/followup":
+            return ("followup", arg, False)
         return None
 
     def handle_slash_command(self, line: str) -> str | None:
@@ -235,8 +238,8 @@ class TUISessionController:
         if cmd == "/help":
             return (
                 "Commands: /help, /mode ask|edit|auto, /status [id], /sessions, /logs <id>, "
-                "/diff, /accept, /reject, /run <task>, /plan <task>, /resume <id>, /cancel, "
-                "/approve once|session|project|deny, /clear"
+                "/diff, /accept, /reject, /run <task>, /plan <task>, /followup <task>, "
+                "/resume <id>, /cancel, /approve once|session|project|deny, /clear"
             )
         if cmd == "/cancel":
             return self.request_cancel()
@@ -395,6 +398,14 @@ def build_textual_app(
                 if kind == "resume" and not arg:
                     self._write_transcript("[yellow]Usage: /resume <session_id>[/yellow]")
                     return
+                if kind == "followup" and not arg:
+                    self._write_transcript("[yellow]Usage: /followup <follow-up task>[/yellow]")
+                    return
+                if kind == "followup" and not ctrl.last_session_id:
+                    self._write_transcript(
+                        "[yellow]No previous session in this TUI yet; use /run first.[/yellow]"
+                    )
+                    return
                 ctrl.push_token(line)
                 self._write_transcript(f"[bold cyan]{escape(line)}[/]")
                 self._run_action_async(kind, arg, plan_only=plan_only)
@@ -536,6 +547,13 @@ def build_textual_app(
                     _status("running")
                     if kind == "resume":
                         verdict = runner.resume(arg)
+                    elif kind == "followup":
+                        verdict = runner.continue_session(
+                            ctrl.last_session_id,
+                            arg,
+                            mode=ctrl.mode,
+                            verify_command=verify_command,
+                        )
                     else:
                         verdict = runner.run(
                             arg,
@@ -543,6 +561,7 @@ def build_textual_app(
                             plan_only=plan_only,
                             verify_command=verify_command,
                         )
+                    ctrl.last_session_id = verdict.session_id
                     ctrl.diff_text = redact_text(get_git_diff_text(active_repo))
                     _write(
                         f"[bold]Verdict:[/] {escape(verdict.status.value)} — "
