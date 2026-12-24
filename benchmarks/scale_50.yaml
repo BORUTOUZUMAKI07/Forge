@@ -1,0 +1,428 @@
+- id: scale_svc_discount_cap
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Cap compute_discount() with optional max_discount parameter. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_discount_negative_rate
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Confirm compute_discount() rejects negative rates. Keep all existing tests
+    green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_discount_over_one_rate
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Confirm compute_discount() rejects rate > 1. Keep all existing tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_subtotal_empty_order
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a unit test confirming subtotal() returns 0.0 for empty orders. Keep all
+    existing tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_subtotal_negative_price
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Ensure subtotal() raises ValueError on negative unit_price. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_subtotal_negative_qty
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Ensure subtotal() raises ValueError on negative qty. Keep all existing tests
+    green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_order_total_rounding
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test verifying order_total() rounds to 2 decimals. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_order_total_full_discount
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Verify order_total() returns 0.0 when discount_rate=1.0. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_store_delete
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add delete(order_id) -> bool to OrderStore and test it. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_store_count
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add count() -> int to OrderStore and test it. Keep all existing tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_store_clear
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add clear() to OrderStore and test it. Keep all existing tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_store_exists
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add exists(order_id) -> bool to OrderStore and test it. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_store_list_empty
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test verifying list_page() returns [] on empty store. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_store_list_past_end
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test verifying list_page(offset=99) returns []. Keep all existing tests
+    green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_store_list_invalid_offset
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Verify list_page(offset=-1) raises ValueError. Keep all existing tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_store_list_invalid_limit
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Verify list_page(limit=0) raises ValueError. Keep all existing tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_store_get_missing
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test verifying get('missing') returns None. Keep all existing tests
+    green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_auth_bearer_case
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test verifying parse_bearer('bearer abc') returns 'abc'. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_auth_bearer_extra_spaces
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test verifying parse_bearer('  Bearer   xyz  ') works. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_auth_bearer_missing_token
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Verify parse_bearer('Bearer   ') raises ValueError. Keep all existing tests
+    green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_auth_bearer_wrong_scheme
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Verify parse_bearer('Token abc') raises ValueError. Keep all existing tests
+    green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_auth_admin_case
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test verifying is_admin() matches 'ADMIN' case-insensitively. Keep all
+    existing tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_auth_member_not_admin
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Verify is_admin() returns False for role='viewer'. Keep all existing tests
+    green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_api_get_order
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add get_order(order_id) delegating to self.store.get(). Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_api_order_count
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add order_count() delegating to len(self.store._orders). Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_api_submit_persists
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test confirming submit_order() persists order in store. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_api_admin_pagination
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test covering admin_list_orders pagination offset/limit. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_api_non_admin_denied
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Verify admin_list_orders raises PermissionError for members. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_models_normalize_email
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add normalize_email(email) helper stripping and lowercasing. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_models_order_immutable
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test confirming Order dataclass is frozen. Keep all existing tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_models_user_default_role
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test confirming User.role defaults to 'member'. Keep all existing tests
+    green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_pricing_zero_discount
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Verify order_total() equals subtotal() when discount_rate=0.0. Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_pricing_multiple_items
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Add a test with 4 OrderItems summing cleanly in subtotal(). Keep all existing
+    tests green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_svc_store_deterministic_sort
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Verify list_page() returns orders sorted by order_id. Keep all existing tests
+    green.
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Multi-file service benchmark task.
+- id: scale_bugfix_01
+  repo_fixture: tests/fixtures/toy_repo_fail
+  task: Fix the add() subtraction bug in calculator.py (variant 1).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Deterministic bugfix regression benchmark.
+- id: scale_bugfix_02
+  repo_fixture: tests/fixtures/toy_repo_fail
+  task: Fix the add() subtraction bug in calculator.py (variant 2).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Deterministic bugfix regression benchmark.
+- id: scale_bugfix_03
+  repo_fixture: tests/fixtures/toy_repo_fail
+  task: Fix the add() subtraction bug in calculator.py (variant 3).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Deterministic bugfix regression benchmark.
+- id: scale_bugfix_04
+  repo_fixture: tests/fixtures/toy_repo_fail
+  task: Fix the add() subtraction bug in calculator.py (variant 4).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Deterministic bugfix regression benchmark.
+- id: scale_bugfix_05
+  repo_fixture: tests/fixtures/toy_repo_fail
+  task: Fix the add() subtraction bug in calculator.py (variant 5).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Deterministic bugfix regression benchmark.
+- id: scale_bugfix_06
+  repo_fixture: tests/fixtures/toy_repo_fail
+  task: Fix the add() subtraction bug in calculator.py (variant 6).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Deterministic bugfix regression benchmark.
+- id: scale_pkg_01
+  repo_fixture: tests/fixtures/real_mini_pkg
+  task: Verify billing package invariants and keep pytest passing (variant 1).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Mini billing package benchmark.
+- id: scale_pkg_02
+  repo_fixture: tests/fixtures/real_mini_pkg
+  task: Verify billing package invariants and keep pytest passing (variant 2).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Mini billing package benchmark.
+- id: scale_pkg_03
+  repo_fixture: tests/fixtures/real_mini_pkg
+  task: Verify billing package invariants and keep pytest passing (variant 3).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Mini billing package benchmark.
+- id: scale_pkg_04
+  repo_fixture: tests/fixtures/real_mini_pkg
+  task: Verify billing package invariants and keep pytest passing (variant 4).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Mini billing package benchmark.
+- id: scale_pkg_05
+  repo_fixture: tests/fixtures/real_mini_pkg
+  task: Verify billing package invariants and keep pytest passing (variant 5).
+  verify_command: python -m pytest -q
+  expected_verdict: VERIFIED_PASS
+  max_steps: 14
+  max_repairs: 2
+  notes: Mini billing package benchmark.
+- id: scale_unverified_01
+  repo_fixture: tests/fixtures/no_tests_repo
+  task: Inspect greeter.py without claiming checks passed (variant 1).
+  verify_command: ''
+  expected_verdict: UNVERIFIED
+  max_steps: 8
+  max_repairs: 0
+  notes: Honest UNVERIFIED contract benchmark.
+- id: scale_unverified_02
+  repo_fixture: tests/fixtures/no_tests_repo
+  task: Inspect greeter.py without claiming checks passed (variant 2).
+  verify_command: ''
+  expected_verdict: UNVERIFIED
+  max_steps: 8
+  max_repairs: 0
+  notes: Honest UNVERIFIED contract benchmark.
+- id: scale_unverified_03
+  repo_fixture: tests/fixtures/no_tests_repo
+  task: Inspect greeter.py without claiming checks passed (variant 3).
+  verify_command: ''
+  expected_verdict: UNVERIFIED
+  max_steps: 8
+  max_repairs: 0
+  notes: Honest UNVERIFIED contract benchmark.
+- id: scale_budget_01
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Rewrite the entire service with full docs (budget test 1).
+  verify_command: python -m pytest -q
+  expected_verdict: BUDGET_HIT
+  max_steps: 2
+  max_repairs: 0
+  notes: Honest BUDGET_HIT contract benchmark.
+- id: scale_budget_02
+  repo_fixture: tests/fixtures/real_service_pkg
+  task: Rewrite the entire service with full docs (budget test 2).
+  verify_command: python -m pytest -q
+  expected_verdict: BUDGET_HIT
+  max_steps: 2
+  max_repairs: 0
+  notes: Honest BUDGET_HIT contract benchmark.

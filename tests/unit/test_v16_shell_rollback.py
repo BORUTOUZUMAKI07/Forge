@@ -67,3 +67,30 @@ def test_rollback_untracked_shell_files_is_opt_in(tmp_path: Path) -> None:
     restored_clean = rb_clean.rollback()
     assert restored_clean == ["generated_by_shell.txt"]
     assert not created.exists()
+
+
+def test_split_safe_and_chain_runs_segments_without_shell(tmp_path: Path, monkeypatch: Any) -> None:
+    import subprocess
+
+    from forge.tools.shell import _split_safe_and_chain
+
+    env = build_sanitized_env()
+    assert _split_safe_and_chain(f'"{sys.executable}" -V && "{sys.executable}" -V', env) is not None
+    assert _split_safe_and_chain(f'"{sys.executable}" -V && echo hi | cat', env) is None
+
+    shell_flags: list[bool] = []
+    real_popen = subprocess.Popen
+
+    def _spy_popen(*args: Any, **kwargs: Any) -> Any:
+        shell_flags.append(bool(kwargs.get("shell", False)))
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _spy_popen)
+    res = run_subprocess_command(
+        f'"{sys.executable}" -V && "{sys.executable}" -V',
+        cwd=str(tmp_path),
+        timeout_seconds=10.0,
+        max_output_chars=2000,
+    )
+    assert res.exit_code == 0
+    assert shell_flags == [False, False]

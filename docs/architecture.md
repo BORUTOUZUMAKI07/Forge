@@ -60,3 +60,19 @@ stateDiagram-v2
 3. **Offline vs. live evaluation separation:** `forge eval --offline` replays deterministic scripted responses strictly tagged `mode="offline_scripted"` to test the harness in CI with zero secrets. It is never aggregated with or reported as live LLM pass rates.
 4. **Honest OS sandbox boundaries:** Linux (`bwrap`) and macOS (`sandbox-exec`) are supported via `--sandbox os`; Docker is opt-in via `--sandbox docker`. Windows lacks an unprivileged kernel sandbox equivalent, so `--sandbox os` fails closed (exit `5`).
 5. **Opt-in destructive rollback:** `ROLLBACK_ON_FAIL` restores snapshotted files byte-for-byte. Newly created untracked shell files are never deleted unless `ROLLBACK_CLEAN_UNTRACKED=true` is explicitly enabled.
+
+## Measured CodeIndex Scale Benchmarks
+
+Measured locally on Windows (CPython 3.13.12, SQLite FTS5 enabled, `scripts/bench_index.py`):
+
+| Metric | 2,000 Python files | 10,000 Python files |
+|---|---:|---:|
+| Cold sync | `5.14 s` | `85.44 s` |
+| Warm no-op sync | `579 ms` | `2.86 s` |
+| Incremental 1-file edit sync | `595 ms` | `2.90 s` |
+| `find_definition` | `2.15 ms` | `9.64 ms` |
+| `find_callers` | `1.17 ms` | `4.17 ms` |
+| `semantic_search` (FTS5 BM25) | `7.64 ms` | `24.65 ms` |
+| SQLite DB size | `4.61 MB` | `22.91 MB` |
+
+Non-Python files (`.js`, `.jsx`, `.ts`, `.tsx`, `.go`, `.rs`) receive lightweight regex declaration symbols plus FTS5 chunks; full AST call-graph edges are Python-only. See [distribution.md](distribution.md) for wheel/sdist build and checksum instructions.

@@ -193,6 +193,65 @@ def _kill_process_tree(pid: int) -> None:
                 killpg(getpgid(pid), sigkill)
 
 
+def _split_safe_and_chain(command: str, env: dict[str, str]) -> list[list[str]] | None:
+    """Split simple `cmd1 && cmd2` chains where every segment runs with `shell=False`."""
+    if "&&" not in command:
+        return None
+    parts = [p.strip() for p in command.split("&&")]
+    if len(parts) < 2 or any(not p for p in parts):
+        return None
+    argvs: list[list[str]] = []
+    for part in parts:
+        argv = _can_run_without_shell(part, env)
+        if argv is None:
+            return None
+        argvs.append(argv)
+    return argvs
+
+
+def _exec_single_popen(
+    target: list[str] | str,
+    *,
+    use_shell: bool,
+    cwd: str,
+    sub_env: dict[str, str],
+    timeout_seconds: float,
+) -> tuple[int, str, str, bool]:
+    kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(  # nosec B602
+        target,
+        shell=use_shell,
+        cwd=cwd,
+        env=sub_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **kwargs,
+    )
+    timed_out = False
+    try:
+        raw_out, raw_err = proc.communicate(timeout=timeout_seconds)
+        exit_code = proc.returncode if proc.returncode is not None else -1
+        stdout = redact_text(raw_out or "")
+        stderr = redact_text(raw_err or "")
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        exit_code = -1
+        _kill_process_tree(proc.pid)
+        try:
+            raw_out, raw_err = proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raw_out, raw_err = "", ""
+        stdout = redact_text(raw_out or "")
+        stderr = redact_text((raw_err or "") + f"\nCommand timed out after {timeout_seconds}s.")
+    return exit_code, stdout, stderr, timed_out
+
+
 def run_subprocess_command(
     command: str,
     *,
@@ -214,38 +273,38 @@ def run_subprocess_command(
             include_pythonpath=include_pythonpath,
         )
     )
-    kwargs: dict[str, Any] = {}
-    if os.name != "nt":
-        kwargs["start_new_session"] = True
-    direct_argv = _can_run_without_shell(command, sub_env)
-    proc = subprocess.Popen(  # nosec B602
-        direct_argv if direct_argv is not None else command,
-        shell=(direct_argv is None),
-        cwd=cwd,
-        env=sub_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **kwargs,
-    )
-    try:
-        raw_out, raw_err = proc.communicate(timeout=timeout_seconds)
-        exit_code = proc.returncode if proc.returncode is not None else -1
-        stdout = redact_text(raw_out or "")
-        stderr = redact_text(raw_err or "")
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        exit_code = -1
-        _kill_process_tree(proc.pid)
-        try:
-            raw_out, raw_err = proc.communicate(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            raw_out, raw_err = "", ""
-        stdout = redact_text(raw_out or "")
-        stderr = redact_text((raw_err or "") + f"\nCommand timed out after {timeout_seconds}s.")
+    safe_chain = _split_safe_and_chain(command, sub_env)
+    if safe_chain is not None:
+        out_parts: list[str] = []
+        err_parts: list[str] = []
+        exit_code = 0
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        for seg_argv in safe_chain:
+            remaining = max(0.01, deadline - time.monotonic())
+            exit_code, s_out, s_err, timed_out = _exec_single_popen(
+                seg_argv,
+                use_shell=False,
+                cwd=cwd,
+                sub_env=sub_env,
+                timeout_seconds=remaining,
+            )
+            if s_out:
+                out_parts.append(s_out)
+            if s_err:
+                err_parts.append(s_err)
+            if timed_out or exit_code != 0:
+                break
+        stdout = "".join(out_parts)
+        stderr = "".join(err_parts)
+    else:
+        direct_argv = _can_run_without_shell(command, sub_env)
+        exit_code, stdout, stderr, timed_out = _exec_single_popen(
+            direct_argv if direct_argv is not None else command,
+            use_shell=(direct_argv is None),
+            cwd=cwd,
+            sub_env=sub_env,
+            timeout_seconds=timeout_seconds,
+        )
 
     duration_ms = int((time.perf_counter() - start) * 1000)
     combined_raw = stdout + ("\n" + stderr if stderr else "")

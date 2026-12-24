@@ -35,3 +35,22 @@ def estimate_cost_usd(
     return round(
         (max(0, prompt_tokens) * in_rate + max(0, completion_tokens) * out_rate) / 1_000_000, 8
     )
+
+
+def format_cost_display(
+    billed_cost_usd: float | None,
+    *,
+    model: str = "",
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+) -> str:
+    """Format cost honestly: billed USD if reported, else labeled table estimate or 'not measured'."""
+    if billed_cost_usd is not None:
+        return f"${billed_cost_usd:.6f} (provider-reported)"
+    if model:
+        est = estimate_cost_usd(
+            model, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
+        )
+        if est is not None:
+            return f"~${est:.6f} (estimated via table {PRICING_TABLE_VERSION}; not billed)"
+    return "not measured"

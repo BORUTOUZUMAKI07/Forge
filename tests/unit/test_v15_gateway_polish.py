@@ -190,3 +190,12 @@ def test_router_stream_retry_deduplicates_partial_deltas() -> None:
     resp2 = gw2.complete_stream([Message(role="user", content="hi")], on_delta=buf2.append)
     assert resp2.text == "clean-final"
     assert "".join(buf2) == "partial-bad-"
+
+
+def test_format_cost_display_never_fabricates_billed_cost() -> None:
+    from forge.gateway.pricing import format_cost_display
+
+    assert "provider-reported" in format_cost_display(0.0123, model="gpt-4o-mini")
+    est = format_cost_display(None, model="gpt-4o-mini", prompt_tokens=1000, completion_tokens=500)
+    assert "estimated" in est and "not billed" in est
+    assert format_cost_display(None, model="unknown-free-model") == "not measured"

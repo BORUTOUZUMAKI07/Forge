@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import hashlib
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -31,11 +33,126 @@ _IGNORED_DIRS: frozenset[str] = frozenset(
 
 _INDEX_SCHEMA_VERSION = "1"
 _MAX_FILE_BYTES = 512_000
+DEFAULT_MAX_INDEX_FILES = 10_000
 _MAX_CHUNK_CHARS = 800
 _TEXT_EXTS: frozenset[str] = frozenset(
-    {".py", ".md", ".toml", ".yaml", ".yml", ".json", ".txt", ".cfg", ".ini", ".rst"}
+    {
+        ".py",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".go",
+        ".rs",
+        ".md",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".json",
+        ".txt",
+        ".cfg",
+        ".ini",
+        ".rst",
+    }
 )
+_GENERIC_SYMBOL_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+    ".js": (
+        ("class", re.compile(r"^\s*(?:export\s+)?class\s+([A-Za-z_$][\w$]*)")),
+        (
+            "function",
+            re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\("),
+        ),
+    ),
+    ".go": (
+        ("class", re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b")),
+        ("function", re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(")),
+    ),
+    ".rs": (
+        (
+            "class",
+            re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)"),
+        ),
+        (
+            "function",
+            re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*[<(]"),
+        ),
+    ),
+}
+_GENERIC_SYMBOL_PATTERNS[".jsx"] = _GENERIC_SYMBOL_PATTERNS[".js"]
+_GENERIC_SYMBOL_PATTERNS[".ts"] = (
+    *_GENERIC_SYMBOL_PATTERNS[".js"],
+    ("class", re.compile(r"^\s*(?:export\s+)?(?:interface|type)\s+([A-Za-z_$][\w$]*)\b")),
+)
+_GENERIC_SYMBOL_PATTERNS[".tsx"] = _GENERIC_SYMBOL_PATTERNS[".ts"]
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}")
+
+
+def _load_gitignore_rules(repo_root: Path) -> list[tuple[bool, bool, str]]:
+    """Parse root `.gitignore` into `(negated, dir_only, pattern)` tuples (pure Python)."""
+    gi = repo_root / ".gitignore"
+    if not gi.is_file():
+        return []
+    rules: list[tuple[bool, bool, str]] = []
+    try:
+        lines = gi.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:].strip()
+        dir_only = line.endswith("/")
+        if dir_only:
+            line = line.rstrip("/")
+        line = line.lstrip("/")
+        if line:
+            rules.append((negated, dir_only, line))
+    return rules
+
+
+def _is_gitignored(rel_path: str, *, is_dir: bool, rules: list[tuple[bool, bool, str]]) -> bool:
+    """Best-effort pure-Python `.gitignore` match (last matching rule wins)."""
+    if not rules:
+        return False
+    norm = rel_path.replace("\\", "/").strip("/")
+    base = norm.rsplit("/", 1)[-1]
+    ignored = False
+    for negated, dir_only, pat in rules:
+        if dir_only and not is_dir:
+            parts = norm.split("/")[:-1]
+            if not any(fnmatch.fnmatch(p, pat) for p in parts) and not fnmatch.fnmatch(
+                "/".join(parts), pat
+            ):
+                continue
+        elif "/" in pat:
+            if not fnmatch.fnmatch(norm, pat):
+                continue
+        elif not fnmatch.fnmatch(base, pat) and not fnmatch.fnmatch(norm, pat):
+            continue
+        ignored = not negated
+    return ignored
+
+
+def _extract_generic_symbols(
+    rel_path: str, suffix: str, source: str
+) -> list[tuple[str, str, str, str, int, int, str, str]]:
+    """Lightweight regex declaration extractor for JS/TS/Go/Rust (pure Python)."""
+    patterns = _GENERIC_SYMBOL_PATTERNS.get(suffix.lower())
+    if not patterns:
+        return []
+    out: list[tuple[str, str, str, str, int, int, str, str]] = []
+    for lineno, line in enumerate(source.splitlines(), start=1):
+        for kind, rx in patterns:
+            m = rx.match(line)
+            if m:
+                name = m.group(1)
+                out.append((rel_path, name, name, kind, lineno, lineno, line.strip()[:160], ""))
+                break
+    return out
+
 
 _BASE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS index_meta (
@@ -237,11 +354,13 @@ class CodeIndex:
         forge_dir: str = ".forge",
         db_path: Path | None = None,
         max_file_bytes: int = _MAX_FILE_BYTES,
+        max_files: int = DEFAULT_MAX_INDEX_FILES,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.forge_dir = forge_dir.replace("\\", "/").strip().strip("/") or ".forge"
         self.db_path = db_path or (self.repo_root / self.forge_dir / "index.db")
         self.max_file_bytes = max_file_bytes
+        self.max_files = max(1, max_files)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         self._conn.row_factory = sqlite3.Row
@@ -281,20 +400,33 @@ class CodeIndex:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _iter_repo_files(self) -> dict[str, Path]:
+    def _iter_repo_files(self) -> tuple[dict[str, Path], bool]:
         skip_dirs = set(_IGNORED_DIRS) | {self.forge_dir.split("/")[0]}
+        gi_rules = _load_gitignore_rules(self.repo_root)
         found: dict[str, Path] = {}
+        truncated = False
         for dirpath, dirnames, filenames in os.walk(self.repo_root):
-            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+            kept_dirs: list[str] = []
+            for d in sorted(dirnames):
+                if d in skip_dirs:
+                    continue
+                d_rel = os.path.relpath(os.path.join(dirpath, d), self.repo_root).replace("\\", "/")
+                if _is_gitignored(d_rel, is_dir=True, rules=gi_rules):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
             for fname in sorted(filenames):
                 full = Path(dirpath) / fname
                 if full.suffix.lower() not in _TEXT_EXTS:
                     continue
                 rel = os.path.relpath(full, self.repo_root).replace("\\", "/")
-                if is_sensitive_read_path(rel):
+                if is_sensitive_read_path(rel) or _is_gitignored(rel, is_dir=False, rules=gi_rules):
                     continue
                 found[rel] = full
-        return found
+                if len(found) >= self.max_files:
+                    truncated = True
+                    return found, truncated
+        return found, truncated
 
     def _delete_path(self, rel_path: str) -> None:
         for table in ("symbols", "imports", "edges", "refs", "chunks", "files"):
@@ -307,11 +439,12 @@ class CodeIndex:
 
     def sync(self) -> dict[str, int]:
         """Incrementally update the index for added, modified, and deleted files."""
+        start = time.perf_counter()
         existing = {
             str(r["path"]): (float(r["mtime"]), int(r["size"]), str(r["sha256"]))
             for r in self._conn.execute("SELECT path, mtime, size, sha256 FROM files").fetchall()
         }
-        on_disk = self._iter_repo_files()
+        on_disk, truncated = self._iter_repo_files()
         indexed = 0
         skipped = 0
         removed = 0
@@ -381,6 +514,15 @@ class CodeIndex:
                             refs,
                         )
                 else:
+                    generic_syms = _extract_generic_symbols(rel, full.suffix, text)
+                    if generic_syms:
+                        self._conn.executemany(
+                            """
+                            INSERT INTO symbols (path, name, qualname, kind, line, end_line, signature, docstring)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            generic_syms,
+                        )
                     chunks = []
                     for i in range(0, min(len(text), _MAX_CHUNK_CHARS * 6), _MAX_CHUNK_CHARS):
                         part = text[i : i + _MAX_CHUNK_CHARS].strip()
@@ -400,11 +542,14 @@ class CodeIndex:
                         )
                 indexed += 1
 
+        duration_ms = int((time.perf_counter() - start) * 1000)
         return {
             "indexed": indexed,
             "skipped": skipped,
             "removed": removed,
             "total_files": len(on_disk),
+            "truncated": 1 if truncated else 0,
+            "duration_ms": duration_ms,
         }
 
     def find_definition(self, name: str, *, limit: int = 25) -> list[dict[str, Any]]:
