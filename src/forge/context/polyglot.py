@@ -84,8 +84,63 @@ _KEYWORDS: frozenset[str] = frozenset(
     }
 )
 
-_CALL_RE = re.compile(r"\b([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*\(")
-_IDENT_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\b")
+_NOISE_REFS: frozenset[str] = frozenset(
+    {
+        "string",
+        "number",
+        "boolean",
+        "any",
+        "unknown",
+        "never",
+        "object",
+        "symbol",
+        "bigint",
+        "error",
+        "Error",
+        "Promise",
+        "Array",
+        "Record",
+        "Partial",
+        "Required",
+        "Readonly",
+        "usize",
+        "isize",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "f32",
+        "f64",
+        "bool",
+        "str",
+        "char",
+        "String",
+        "Vec",
+        "Option",
+        "Result",
+        "Box",
+        "Arc",
+        "Rc",
+        "Ok",
+        "Err",
+        "Some",
+        "None",
+        "fmt",
+        "err",
+        "int",
+        "byte",
+        "rune",
+        "context",
+        "Context",
+    }
+)
+
+_CALL_RE = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*\(")
+_IDENT_RE = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]*)(?![\w$])")
 _JS_IMPORT_RE = re.compile(r"""^\s*import\s+(?:.+?\s+from\s+)?['"]([^'"]+)['"]""")
 _JS_REQ_RE = re.compile(r"""\brequire\(\s*['"]([^'"]+)['"]\s*\)""")
 _GO_IMPORT_SINGLE_RE = re.compile(r"""^\s*import\s+(?:([A-Za-z_]\w*)\s+)?['"]([^'"]+)['"]""")
@@ -272,10 +327,10 @@ def extract_polyglot_facts(
                     continue
                 edges.append((rel_path, caller, callee, lineno))
 
-            # 4. Identifier references.
+            # 4. Identifier references (skip ultra-common builtin type names).
             for im in _IDENT_RE.finditer(code):
                 ident = im.group(1)
-                if ident in _KEYWORDS or len(ident) < 2:
+                if ident in _KEYWORDS or ident in _NOISE_REFS or len(ident) < 2:
                     continue
                 refs.append((rel_path, ident, lineno, im.start(1)))
 

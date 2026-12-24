@@ -17,8 +17,10 @@ class DetectedCheck:
 
 
 def _has_python_tests(repo_root: Path) -> bool:
-    if (repo_root / "tests").is_dir():
-        return True
+    for dname in ("tests", "testing", "test"):
+        test_dir = repo_root / dname
+        if test_dir.is_dir() and any(test_dir.rglob("*.py")):
+            return True
     if any(p.is_file() for p in repo_root.glob("test_*.py")):
         return True
     return any(p.is_file() for p in repo_root.glob("*_test.py"))

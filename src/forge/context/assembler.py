@@ -271,16 +271,20 @@ class ContextAssembler:
 
         for item in ranked:
             section = f"## [{item.kind.upper()}] {item.source}\n{item.content}\n"
-            if used + len(section) > effective_char_cap:
-                remaining = effective_char_cap - used
+            sep_cost = 1 if sections else 0
+            if used + sep_cost + len(section) > effective_char_cap:
+                remaining = effective_char_cap - used - sep_cost
                 if remaining > 200:
                     sections.append(section[: remaining - 30] + "\n... [context budget reached]\n")
                 truncated = True
                 break
             sections.append(section)
-            used += len(section)
+            used += sep_cost + len(section)
 
         rendered = "\n".join(sections)
+        if len(rendered) > effective_char_cap:
+            rendered = rendered[:effective_char_cap]
+            truncated = True
         return ContextBundle(
             repo_map=repo_map,
             items=ranked,
