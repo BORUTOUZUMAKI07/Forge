@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from forge.context.polyglot import POLYGLOT_EXTS, extract_polyglot_facts
 from forge.safety.path_policy import is_sensitive_read_path
 from forge.safety.redact import redact_text
 
@@ -514,15 +515,43 @@ class CodeIndex:
                             refs,
                         )
                 else:
-                    generic_syms = _extract_generic_symbols(rel, full.suffix, text)
-                    if generic_syms:
-                        self._conn.executemany(
-                            """
-                            INSERT INTO symbols (path, name, qualname, kind, line, end_line, signature, docstring)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            generic_syms,
+                    if full.suffix.lower() in POLYGLOT_EXTS:
+                        p_syms, p_imps, p_edges, p_refs = extract_polyglot_facts(
+                            rel, full.suffix, text
                         )
+                        if p_syms:
+                            self._conn.executemany(
+                                """
+                                INSERT INTO symbols (path, name, qualname, kind, line, end_line, signature, docstring)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                p_syms,
+                            )
+                        if p_imps:
+                            self._conn.executemany(
+                                "INSERT INTO imports (path, module, alias, line) VALUES (?, ?, ?, ?)",
+                                p_imps,
+                            )
+                        if p_edges:
+                            self._conn.executemany(
+                                "INSERT INTO edges (path, caller, callee, line) VALUES (?, ?, ?, ?)",
+                                p_edges,
+                            )
+                        if p_refs:
+                            self._conn.executemany(
+                                "INSERT INTO refs (path, name, line, col) VALUES (?, ?, ?, ?)",
+                                p_refs,
+                            )
+                    else:
+                        generic_syms = _extract_generic_symbols(rel, full.suffix, text)
+                        if generic_syms:
+                            self._conn.executemany(
+                                """
+                                INSERT INTO symbols (path, name, qualname, kind, line, end_line, signature, docstring)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                generic_syms,
+                            )
                     chunks = []
                     for i in range(0, min(len(text), _MAX_CHUNK_CHARS * 6), _MAX_CHUNK_CHARS):
                         part = text[i : i + _MAX_CHUNK_CHARS].strip()

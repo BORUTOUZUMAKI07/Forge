@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+from forge.agent.refactor_guard import check_python_syntax, find_signature_impact
 from forge.agent.rollback import RollbackManager
 from forge.store.audit import AuditLog
 from forge.tools.base import ToolContext
@@ -231,6 +232,17 @@ class ActionExecutor:
                         touched_files.append(f)
                 self._audit.patch_applied(files=files, ok=True, detail=action.summary)
                 history_entries.append(f"PATCH applied to {', '.join(files)}: {action.summary}")
+                syntax_errors = check_python_syntax(tool_ctx.jail.repo_root, files)
+                if syntax_errors:
+                    err_msg = "SYNTAX CHECK FAILED after patch: " + "; ".join(syntax_errors)
+                    history_entries.append(err_msg)
+                    return ActionOutcome(proceed_to_verify=False, error=err_msg, kind="ERROR")
+                impact = find_signature_impact(
+                    tool_ctx.jail.repo_root,
+                    action.unified_diff,
+                    forge_dir=tool_ctx.config.forge_dir,
+                )
+                history_entries.extend(impact)
                 return ActionOutcome(proceed_to_verify=True, kind="PATCH_APPLIED")
             err = res.error or "Patch failed to apply."
             self._audit.patch_applied(files=[], ok=False, detail=err)
