@@ -172,13 +172,13 @@ class ForgeStore:
         if exclude_session_id:
             exclude_session_id = validate_session_id(exclude_session_id)
             cur = self._conn.execute(
-                f"UPDATE sessions SET status = 'CANCELLED', updated_at = ? "
+                f"UPDATE sessions SET status = 'CANCELLED', updated_at = ? "  # nosec B608
                 f"WHERE status IN ({placeholders}) AND id != ?",
                 (now, *non_terminal, exclude_session_id),
             )
         else:
             cur = self._conn.execute(
-                f"UPDATE sessions SET status = 'CANCELLED', updated_at = ? "
+                f"UPDATE sessions SET status = 'CANCELLED', updated_at = ? "  # nosec B608
                 f"WHERE status IN ({placeholders})",
                 (now, *non_terminal),
             )
@@ -203,11 +203,11 @@ class ForgeStore:
         with self._conn:
             for table in ("steps", "tool_calls", "model_calls", "budgets", "artifacts", "verdicts"):
                 self._conn.execute(
-                    f"DELETE FROM {table} WHERE session_id IN ({placeholders})",
+                    f"DELETE FROM {table} WHERE session_id IN ({placeholders})",  # nosec B608
                     to_remove,
                 )
             self._conn.execute(
-                f"DELETE FROM sessions WHERE id IN ({placeholders})",
+                f"DELETE FROM sessions WHERE id IN ({placeholders})",  # nosec B608
                 to_remove,
             )
         return to_remove

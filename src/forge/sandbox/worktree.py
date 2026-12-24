@@ -60,6 +60,23 @@ class WorktreeSandbox:
         self.worktree_path = target
         return target
 
+    def _run_git_bytes(
+        self, args: list[str], *, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        target_cwd = cwd or self.repo_root
+        cmd = ["git"]
+        cmd.extend(["-c", f"safe.directory={self.repo_root.as_posix()}"])
+        if self.worktree_path is not None:
+            cmd.extend(["-c", f"safe.directory={self.worktree_path.resolve().as_posix()}"])
+        cmd.extend(args)
+        return subprocess.run(
+            cmd,
+            cwd=str(target_cwd),
+            capture_output=True,
+            timeout=60.0,
+            check=False,
+        )
+
     def diff(self) -> str:
         """Return unified diff of all changes made inside the worktree."""
         if self.worktree_path is None:
@@ -67,18 +84,25 @@ class WorktreeSandbox:
         proc = self._run_git(["diff"], cwd=self.worktree_path)
         return proc.stdout if proc.returncode == 0 else ""
 
+    def diff_bytes(self) -> bytes:
+        """Return raw unified diff bytes preserving exact line endings for `git apply`."""
+        if self.worktree_path is None:
+            return b""
+        proc = self._run_git_bytes(["diff", "--binary"], cwd=self.worktree_path)
+        return proc.stdout if proc.returncode == 0 else b""
+
     def apply_to_main(self) -> bool:
         """Safely verify and apply the worktree diff back onto repo_root.
 
         Returns True if changes were applied, False if the diff was empty.
         Raises ForgeError if `git apply --check` fails (main repo stays untouched).
         """
-        diff_text = self.diff()
-        if not diff_text.strip():
+        raw_diff = self.diff_bytes()
+        if not raw_diff.strip():
             return False
         with tempfile.NamedTemporaryFile(mode="wb", suffix=".patch", delete=False) as patch_file:
             patch_path = Path(patch_file.name)
-            patch_file.write(diff_text.encode("utf-8"))
+            patch_file.write(raw_diff)
         try:
             check_proc = self._run_git(["apply", "--check", str(patch_path)], cwd=self.repo_root)
             if check_proc.returncode != 0:

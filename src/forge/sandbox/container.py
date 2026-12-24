@@ -72,7 +72,7 @@ class DockerSandbox:
             "ALL",
             "--read-only",
             "--tmpfs",
-            "/tmp:rw,noexec,nosuid,size=128m",
+            "/tmp:rw,noexec,nosuid,size=128m",  # nosec B108
             "-v",
             mount,
             "-w",

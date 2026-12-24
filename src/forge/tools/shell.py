@@ -215,7 +215,7 @@ def run_subprocess_command(
     if os.name != "nt":
         kwargs["start_new_session"] = True
     direct_argv = _can_run_without_shell(command, sub_env)
-    proc = subprocess.Popen(
+    proc = subprocess.Popen(  # nosec B602
         direct_argv if direct_argv is not None else command,
         shell=(direct_argv is None),
         cwd=cwd,

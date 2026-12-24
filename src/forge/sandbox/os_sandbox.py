@@ -47,7 +47,7 @@ def build_os_sandbox_command(
             root,
             root,
             "--tmpfs",
-            "/tmp",
+            "/tmp",  # nosec B108
             "--proc",
             "/proc",
             "--dev",

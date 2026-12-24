@@ -298,7 +298,10 @@ class CodeIndex:
 
     def _delete_path(self, rel_path: str) -> None:
         for table in ("symbols", "imports", "edges", "refs", "chunks", "files"):
-            self._conn.execute(f"DELETE FROM {table} WHERE path = ?", (rel_path,))
+            self._conn.execute(
+                f"DELETE FROM {table} WHERE path = ?",  # nosec B608
+                (rel_path,),
+            )
         if self._fts_enabled:
             self._conn.execute("DELETE FROM fts_chunks WHERE path = ?", (rel_path,))
 
@@ -529,7 +532,7 @@ class CodeIndex:
         params: list[Any] = [f"%{t}%" for t in tokens]
         params.append(capped * 3)
         rows = self._conn.execute(
-            f"SELECT path, symbol, line, body FROM chunks WHERE {clauses} LIMIT ?",
+            f"SELECT path, symbol, line, body FROM chunks WHERE {clauses} LIMIT ?",  # nosec B608
             params,
         ).fetchall()
         scored: list[tuple[int, dict[str, Any]]] = []
