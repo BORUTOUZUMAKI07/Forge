@@ -69,6 +69,9 @@ def build_sanitized_env(
     # Enforce UTF-8 output consistently on Windows and POSIX.
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    # Avoid stale .pyc bytecode collisions when Forge patches a file to the same
+    # byte length within the same filesystem mtime second during verify/repair loops.
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     return env
 
 
