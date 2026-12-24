@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import warnings
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -52,7 +53,9 @@ def _format_args(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
 def extract_python_symbols(source: str, *, rel_path: str) -> FileSymbols:
     """Parse Python source with stdlib ast and return imports + top-level/class symbols."""
     try:
-        tree = ast.parse(source, filename=rel_path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source, filename=rel_path)
     except SyntaxError:
         return FileSymbols(path=rel_path, language="python")
 

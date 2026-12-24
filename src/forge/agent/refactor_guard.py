@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import re
+import warnings
 from pathlib import Path
 
 from forge.context.index import CodeIndex
@@ -27,7 +28,9 @@ def check_python_syntax(repo_root: Path, rel_paths: list[str]) -> list[str]:
             continue
         try:
             source = full.read_text(encoding="utf-8", errors="replace")
-            ast.parse(source, filename=rel)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                ast.parse(source, filename=rel)
         except SyntaxError as exc:
             line_no = exc.lineno or 0
             msg = exc.msg or "invalid syntax"

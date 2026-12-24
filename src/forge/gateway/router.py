@@ -34,6 +34,14 @@ def _default_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _compact_provider_error(exc: ProviderError, *, max_chars: int = 240) -> str:
+    """Collapse multi-line provider JSON bodies into a readable single-line summary."""
+    collapsed = " ".join(exc.message.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max_chars - 3] + "..."
+
+
 class ModelGateway:
     """Routes completion requests across configured providers with retries, fallback, and budget checks."""
 
@@ -144,6 +152,13 @@ class ModelGateway:
         """Return seconds to wait before retry, or -1.0 to move to the next provider."""
         if not exc.retryable or attempt >= self.max_retries:
             return -1.0
+        # Daily/hard quota exhaustion or long Retry-After (>60s) will not recover within
+        # a short retry window; skip retrying immediately.
+        if exc.status_code == 429 and (
+            exc.error_kind == "quota"
+            or (exc.retry_after_seconds is not None and exc.retry_after_seconds > 60.0)
+        ):
+            return -1.0
         if exc.status_code == 429 and has_fallback and attempt >= 1:
             return -1.0
         cap = 4.0 if has_fallback else self._max_backoff
@@ -173,7 +188,7 @@ class ModelGateway:
         if status == 429:
             advertised = exc.retry_after_seconds
             seconds = (
-                min(max(advertised, 5.0), 60.0)
+                min(max(advertised, 5.0), 3600.0)
                 if advertised is not None
                 else (120.0 if kind == "quota" else 20.0)
             )
@@ -349,7 +364,9 @@ class ModelGateway:
                 except ProviderError as exc:
                     if attempt_emitted:
                         prior_partial_emitted = True
-                    errors.append(f"{provider.name}({chosen_model}): {exc.message}")
+                    errors.append(
+                        f"{provider.name}({chosen_model}): {_compact_provider_error(exc)}"
+                    )
                     delay = self._backoff_delay(exc, attempt, has_fallback=len(candidates) > 1)
                     if delay >= 0:
                         self._record_failure(
@@ -472,7 +489,9 @@ class ModelGateway:
                 except ProviderError as exc:
                     if attempt_emitted:
                         prior_partial_emitted = True
-                    errors.append(f"{provider.name}({chosen_model}): {exc.message}")
+                    errors.append(
+                        f"{provider.name}({chosen_model}): {_compact_provider_error(exc)}"
+                    )
                     delay = self._backoff_delay(exc, attempt, has_fallback=len(candidates) > 1)
                     if delay >= 0:
                         self._record_failure(

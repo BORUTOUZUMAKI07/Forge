@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 from forge.errors import CommandBlockedError
@@ -47,6 +48,7 @@ def build_sanitized_env(
     *,
     allow_keys: Iterable[str] | None = None,
     include_pythonpath: bool = False,
+    cwd: str | os.PathLike[str] | None = None,
 ) -> dict[str, str]:
     """Return a minimal subprocess environment without leaking secret-laden env vars."""
     allowed = set(_SAFE_ENV_KEYS)
@@ -59,14 +61,29 @@ def build_sanitized_env(
         val = os.environ.get(key)
         if val is not None:
             env[key] = val
-    # Prefer the running Python's environment (venv) so `python -m pytest` resolves
-    # consistently when forge is launched from a venv.
+    # Prefer the target repo's own virtual environment (`.venv` or `venv`) before
+    # Forge's running interpreter dir so `pytest`/`ruff`/`mypy` execute against the
+    # project under edit rather than global Python or Forge's isolated tool venv.
+    repo_bin: str | None = None
+    if cwd is not None:
+        cwd_path = Path(cwd)
+        for venv_name in (".venv", "venv"):
+            venv_root = cwd_path / venv_name
+            bin_dir = venv_root / ("Scripts" if os.name == "nt" else "bin")
+            if bin_dir.is_dir():
+                repo_bin = str(bin_dir)
+                env["VIRTUAL_ENV"] = str(venv_root)
+                break
+    cur_path = env.get("PATH", "")
+    parts = cur_path.split(os.pathsep) if cur_path else []
     py_dir = os.path.dirname(sys.executable)
-    if py_dir:
-        cur_path = env.get("PATH", "")
-        parts = cur_path.split(os.pathsep) if cur_path else []
-        if py_dir not in parts:
-            env["PATH"] = os.pathsep.join([py_dir, *parts]) if parts else py_dir
+    if py_dir and py_dir not in parts:
+        parts.insert(0, py_dir)
+    if repo_bin:
+        parts = [p for p in parts if p != repo_bin]
+        parts.insert(0, repo_bin)
+    if parts:
+        env["PATH"] = os.pathsep.join(parts)
     # Enforce UTF-8 output consistently on Windows and POSIX.
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -366,6 +383,7 @@ def run_subprocess_command(
         else build_sanitized_env(
             allow_keys=allow_env_keys,
             include_pythonpath=include_pythonpath,
+            cwd=cwd,
         )
     )
     safe_chain = _split_safe_and_chain(command, sub_env)

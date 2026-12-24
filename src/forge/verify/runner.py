@@ -11,7 +11,7 @@ from pathlib import Path
 from forge.errors import PolicyError
 from forge.safety.approvals import ApprovalManager
 from forge.safety.policy import classify_command, evaluate_command_policy
-from forge.tools.shell import run_subprocess_command
+from forge.tools.shell import build_sanitized_env, run_subprocess_command
 from forge.types import CommandClass, RunMode, VerdictStatus, VerificationCheck, VerificationResult
 from forge.verify.detectors import DetectedCheck, detect_verification_commands
 
@@ -81,7 +81,12 @@ def _split_shell_chain(command: str) -> list[str]:
     return segments
 
 
-def _single_executable_exists(segment: str) -> bool:
+def _single_executable_exists(
+    segment: str,
+    *,
+    cwd: Path | None = None,
+    search_path: str | None = None,
+) -> bool:
     stripped = segment.strip()
     if not stripped:
         return True
@@ -96,16 +101,20 @@ def _single_executable_exists(segment: str) -> bool:
         return False
     if first.lower() in _SHELL_BUILTINS:
         return True
-    if Path(first).is_file():
+    candidate = Path(first)
+    if candidate.is_file():
         return True
-    return shutil.which(first) is not None
+    if cwd is not None and not candidate.is_absolute() and (cwd / candidate).is_file():
+        return True
+    return shutil.which(first, path=search_path) is not None
 
 
-def _executable_exists(command: str) -> bool:
+def _executable_exists(command: str, *, cwd: Path | None = None) -> bool:
     segments = _split_shell_chain(command.strip())
     if not segments:
         return False
-    return all(_single_executable_exists(seg) for seg in segments)
+    search_path = build_sanitized_env(cwd=cwd).get("PATH") if cwd is not None else None
+    return all(_single_executable_exists(seg, cwd=cwd, search_path=search_path) for seg in segments)
 
 
 class Verifier:
@@ -185,7 +194,7 @@ class Verifier:
                         f"Verification command denied ({cmd_class.value}): "
                         f"{check.command} ({decision.reason})"
                     )
-            if not _executable_exists(check.command):
+            if not _executable_exists(check.command, cwd=repo_root):
                 any_missing = True
                 results.append(
                     VerificationCheck(

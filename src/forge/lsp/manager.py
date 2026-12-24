@@ -87,8 +87,11 @@ class LSPManager:
                 try:
                     source = full.read_text(encoding="utf-8", errors="replace")
                     import ast
+                    import warnings
 
-                    ast.parse(source, filename=rel_path)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", SyntaxWarning)
+                        ast.parse(source, filename=rel_path)
                     return LSPDiagnosticsReport(engine="ast_degraded", diagnostics=[])
                 except SyntaxError as exc:
                     return LSPDiagnosticsReport(

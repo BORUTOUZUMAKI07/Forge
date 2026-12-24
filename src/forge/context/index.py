@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -275,7 +276,9 @@ def _extract_python_facts(
     chunks: list[tuple[str, str, int, str]] = []
 
     try:
-        tree = ast.parse(source, filename=rel_path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source, filename=rel_path)
     except SyntaxError:
         chunks.append((rel_path, "<file>", 1, redact_text(source[:_MAX_CHUNK_CHARS])))
         return symbols, imports, edges, refs, chunks
