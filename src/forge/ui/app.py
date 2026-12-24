@@ -326,6 +326,15 @@ def build_textual_app(
 
     class ForgeTextualApp(App[None]):  # type: ignore[misc]
         TITLE = f"Forge — {repo_root.name}"
+        CSS = """
+        #left_pane { width: 22%; border-right: solid $surface-lighten-2; padding: 0 1; }
+        #center_pane { width: 50%; padding: 0 1; }
+        #right_pane { width: 28%; border-left: solid $surface-lighten-2; padding: 0 1; }
+        #sessions_title { text-style: bold; margin-bottom: 1; }
+        #status { text-style: bold; margin-bottom: 1; }
+        #tools { height: 55%; border-bottom: solid $surface-lighten-2; }
+        #diff { height: 45%; }
+        """
         BINDINGS = [
             ("ctrl+q", "quit", "Quit"),
             ("ctrl+l", "clear_log", "Clear"),
@@ -337,13 +346,13 @@ def build_textual_app(
             with Horizontal():
                 with Vertical(id="left_pane"):
                     yield Static("Sessions", id="sessions_title")
-                    yield RichLog(id="sessions", wrap=False)
+                    yield RichLog(id="sessions", wrap=False, markup=True)
                 with Vertical(id="center_pane"):
-                    yield RichLog(id="transcript", wrap=True, highlight=True)
+                    yield RichLog(id="transcript", wrap=True, highlight=True, markup=True)
                 with Vertical(id="right_pane"):
                     yield Static(self._status_text(), id="status")
-                    yield RichLog(id="tools", wrap=True, highlight=True)
-                    yield RichLog(id="diff", wrap=True, highlight=True)
+                    yield RichLog(id="tools", wrap=True, highlight=True, markup=True)
+                    yield RichLog(id="diff", wrap=True, highlight=True, markup=False)
             yield Input(placeholder="Task or /command (/help)...", id="composer")
             yield Footer()
 
