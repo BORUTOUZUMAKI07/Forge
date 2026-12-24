@@ -15,6 +15,7 @@ from typing import Any
 from forge.errors import CommandBlockedError
 from forge.safety.policy import evaluate_command_policy
 from forge.safety.redact import redact_text
+from forge.sandbox.win_job import WindowsJobObject
 from forge.tools.base import Tool, ToolContext, tail_text
 from forge.types import CommandExecution, ToolMeta, ToolResult
 
@@ -209,6 +210,97 @@ def _split_safe_and_chain(command: str, env: dict[str, str]) -> list[list[str]] 
     return argvs
 
 
+def _split_safe_pipeline(command: str, env: dict[str, str]) -> list[list[str]] | None:
+    """Split simple `cmd1 | cmd2` pipelines where every stage runs with `shell=False`."""
+    if "|" not in command or "||" in command or "&&" in command:
+        return None
+    parts = [p.strip() for p in command.split("|")]
+    if len(parts) < 2 or any(not p for p in parts):
+        return None
+    stages: list[list[str]] = []
+    for part in parts:
+        argv = _can_run_without_shell(part, env)
+        if argv is None:
+            return None
+        stages.append(argv)
+    return stages
+
+
+def _exec_safe_pipeline(
+    stages: list[list[str]],
+    *,
+    cwd: str,
+    sub_env: dict[str, str],
+    timeout_seconds: float,
+) -> tuple[int, str, str, bool]:
+    """Execute a multi-stage `shell=False` pipeline with timeout, tree kill, and redaction."""
+    kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    procs: list[subprocess.Popen[str]] = []
+    timed_out = False
+    with WindowsJobObject() as job:
+        prev_stdout: Any = None
+        try:
+            for idx, argv in enumerate(stages):
+                is_last = idx == len(stages) - 1
+                proc = subprocess.Popen(  # nosec B602
+                    argv,
+                    shell=False,
+                    cwd=cwd,
+                    env=sub_env,
+                    stdin=prev_stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    **kwargs,
+                )
+                job.assign_pid(proc.pid)
+                procs.append(proc)
+                if prev_stdout is not None:
+                    with contextlib.suppress(OSError):
+                        prev_stdout.close()
+                prev_stdout = None if is_last else proc.stdout
+
+            deadline = time.monotonic() + max(0.0, timeout_seconds)
+            stderr_chunks: list[str] = []
+            raw_out = ""
+            for idx in range(len(procs) - 1, -1, -1):
+                p = procs[idx]
+                remaining = max(0.01, deadline - time.monotonic())
+                try:
+                    if idx == len(procs) - 1:
+                        out_s, err_s = p.communicate(timeout=remaining)
+                        raw_out = out_s or ""
+                    else:
+                        err_s = p.stderr.read() if p.stderr is not None else ""
+                        p.wait(timeout=remaining)
+                    if err_s:
+                        stderr_chunks.append(err_s)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    job.terminate()
+                    for kp in procs:
+                        _kill_process_tree(kp.pid)
+                        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                            kp.kill()
+                    stderr_chunks.append(f"\nPipeline timed out after {timeout_seconds}s.")
+                    break
+            exit_code = (
+                -1
+                if timed_out
+                else (procs[-1].returncode if procs[-1].returncode is not None else -1)
+            )
+            return exit_code, redact_text(raw_out), redact_text("".join(stderr_chunks)), timed_out
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    with contextlib.suppress(OSError):
+                        _kill_process_tree(p.pid)
+
+
 def _exec_single_popen(
     target: list[str] | str,
     *,
@@ -220,36 +312,39 @@ def _exec_single_popen(
     kwargs: dict[str, Any] = {}
     if os.name != "nt":
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen(  # nosec B602
-        target,
-        shell=use_shell,
-        cwd=cwd,
-        env=sub_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **kwargs,
-    )
-    timed_out = False
-    try:
-        raw_out, raw_err = proc.communicate(timeout=timeout_seconds)
-        exit_code = proc.returncode if proc.returncode is not None else -1
-        stdout = redact_text(raw_out or "")
-        stderr = redact_text(raw_err or "")
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        exit_code = -1
-        _kill_process_tree(proc.pid)
+    with WindowsJobObject() as job:
+        proc = subprocess.Popen(  # nosec B602
+            target,
+            shell=use_shell,
+            cwd=cwd,
+            env=sub_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **kwargs,
+        )
+        job.assign_pid(proc.pid)
+        timed_out = False
         try:
-            raw_out, raw_err = proc.communicate(timeout=5.0)
+            raw_out, raw_err = proc.communicate(timeout=timeout_seconds)
+            exit_code = proc.returncode if proc.returncode is not None else -1
+            stdout = redact_text(raw_out or "")
+            stderr = redact_text(raw_err or "")
         except subprocess.TimeoutExpired:
-            proc.kill()
-            raw_out, raw_err = "", ""
-        stdout = redact_text(raw_out or "")
-        stderr = redact_text((raw_err or "") + f"\nCommand timed out after {timeout_seconds}s.")
-    return exit_code, stdout, stderr, timed_out
+            timed_out = True
+            exit_code = -1
+            job.terminate()
+            _kill_process_tree(proc.pid)
+            try:
+                raw_out, raw_err = proc.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raw_out, raw_err = "", ""
+            stdout = redact_text(raw_out or "")
+            stderr = redact_text((raw_err or "") + f"\nCommand timed out after {timeout_seconds}s.")
+        return exit_code, stdout, stderr, timed_out
 
 
 def run_subprocess_command(
@@ -274,7 +369,15 @@ def run_subprocess_command(
         )
     )
     safe_chain = _split_safe_and_chain(command, sub_env)
-    if safe_chain is not None:
+    safe_pipe = None if safe_chain is not None else _split_safe_pipeline(command, sub_env)
+    if safe_pipe is not None:
+        exit_code, stdout, stderr, timed_out = _exec_safe_pipeline(
+            safe_pipe,
+            cwd=cwd,
+            sub_env=sub_env,
+            timeout_seconds=timeout_seconds,
+        )
+    elif safe_chain is not None:
         out_parts: list[str] = []
         err_parts: list[str] = []
         exit_code = 0
