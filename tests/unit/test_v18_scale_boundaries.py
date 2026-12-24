@@ -1,15 +1,12 @@
-"""Unit tests for v18 boundary upgrades: shell=False pipelines, Win Job Objects, OIDC release, OSS bench."""
+"""Unit tests for v18 shell=False pipelines and Windows Job Object containment."""
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
-
-import yaml
 
 from forge.sandbox.win_job import WindowsJobObject, is_windows_job_supported
 from forge.tools.shell import _split_safe_pipeline, build_sanitized_env, run_subprocess_command
@@ -56,43 +53,3 @@ def test_windows_job_object_lifecycle() -> None:
                 if proc.poll() is None:
                     proc.kill()
     assert not job.active
-
-
-def test_release_workflow_uses_oidc_trusted_publishing() -> None:
-    wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "release.yml"
-    data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
-    pub = data["jobs"]["publish-pypi"]
-    assert pub["permissions"]["id-token"] == "write"
-    assert "refs/tags/v" in pub["if"]
-    assert any(
-        str(s.get("uses", "")).startswith("pypa/gh-action-pypi-publish@") for s in pub["steps"]
-    )
-
-
-def test_oss_bench_manifest_dry_run(tmp_path: Path) -> None:
-    manifest = tmp_path / "oss.yaml"
-    manifest.write_text(
-        yaml.safe_dump(
-            [
-                {
-                    "id": "demo_oss",
-                    "repo": str(tmp_path),
-                    "task": "Fix sample issue",
-                    "verify_command": "python -m pytest -q",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-    script = Path(__file__).resolve().parents[2] / "scripts" / "bench_oss.py"
-    proc = subprocess.run(
-        [sys.executable, str(script), str(manifest), "--dry-run"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    payload = json.loads(proc.stdout)
-    assert payload["mode"] == "dry_run"
-    assert payload["valid"] is True
-    assert payload["task_ids"] == ["demo_oss"]

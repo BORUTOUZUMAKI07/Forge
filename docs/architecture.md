@@ -75,4 +75,4 @@ Measured locally on Windows (CPython 3.13.12, SQLite FTS5 enabled, `scripts/benc
 | `semantic_search` (FTS5 BM25) | `7.64 ms` | `24.65 ms` |
 | SQLite DB size | `4.61 MB` | `22.91 MB` |
 
-Non-Python files (`.js`, `.jsx`, `.ts`, `.tsx`, `.go`, `.rs`) receive lightweight regex declaration symbols plus FTS5 chunks; full AST call-graph edges are Python-only. See [distribution.md](distribution.md) for wheel/sdist build and checksum instructions.
+Non-Python files (`.js`, `.jsx`, `.ts`, `.tsx`, `.go`, `.rs`) receive lightweight regex declaration symbols plus FTS5 chunks; full AST call-graph edges are Python-only.
