@@ -128,7 +128,7 @@ def _search_python(
                 break
 
     for fpath in files_to_scan:
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:
             truncated = True
             return matches, truncated
         try:
@@ -150,7 +150,7 @@ def _search_python(
         except OSError:
             continue
         for idx, line in enumerate(text.splitlines(), start=1):
-            if idx % 200 == 0 and time.monotonic() > deadline:
+            if idx % 200 == 0 and time.monotonic() >= deadline:
                 truncated = True
                 return matches, truncated
             bounded_line = (

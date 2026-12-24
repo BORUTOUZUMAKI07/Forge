@@ -162,11 +162,15 @@ def test_live_dashboard_renders_cleanly(tmp_path: Path) -> None:
 
 
 def test_tui_commands_and_cli_help(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
     cli = CliRunner()
     help_res = cli.invoke(app, ["run", "--help"])
+    plain_help = ansi_re.sub("", help_res.output)
     assert help_res.exit_code == 0
-    assert "--live" in help_res.output
-    assert "--worktree" in help_res.output
+    assert "--live" in plain_help
+    assert "--worktree" in plain_help
 
     tui_help = cli.invoke(app, ["tui", "--help"])
     assert tui_help.exit_code == 0

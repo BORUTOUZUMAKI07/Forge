@@ -382,10 +382,13 @@ def test_cli_mcp_list_export_exec_and_review(tmp_path: Path) -> None:
     assert bundle["session"]["id"] == sid
     assert len(bundle["trace_events"]) == 1
 
+    import re
+
     # 3. forge exec --help and forge review on clean git repo
     exec_help = runner.invoke(app, ["exec", "--help"])
+    plain_exec_help = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", exec_help.stdout)
     assert exec_help.exit_code == 0
-    assert "--json" in exec_help.stdout
+    assert "--json" in plain_exec_help
 
     safe_dir = str(tmp_path).replace("\\", "/")
     subprocess.run(

@@ -69,10 +69,14 @@ def test_os_sandbox_unavailable_reports_clear_error_on_windows(tmp_path: Path) -
 
 
 def test_cli_sandbox_os_option_present_and_mcp_login_help() -> None:
+    import re
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
     for cmd in ("run", "exec", "resume", "tui"):
         res = runner.invoke(app, [cmd, "--help"])
-        assert res.exit_code == 0, res.stdout
-        assert "|os" in res.stdout or "| os" in res.stdout
+        plain = ansi_re.sub("", res.stdout)
+        assert res.exit_code == 0, plain
+        assert "|os" in plain or "| os" in plain
 
     if sys.platform == "win32":
         # Honest fail-closed behavior on Windows where bwrap/sandbox-exec are unavailable.
@@ -80,9 +84,10 @@ def test_cli_sandbox_os_option_present_and_mcp_login_help() -> None:
         assert exec_os.exit_code == 5
 
     login_help = runner.invoke(app, ["mcp", "login", "--help"])
-    assert login_help.exit_code == 0, login_help.stdout
-    assert "--authorize-url" in login_help.stdout
-    assert "--token-url" in login_help.stdout
+    plain_login = ansi_re.sub("", login_help.stdout)
+    assert login_help.exit_code == 0, plain_login
+    assert "--authorize-url" in plain_login
+    assert "--token-url" in plain_login
 
 
 def test_oauth_extract_code_state_and_save_token(tmp_path: Path) -> None:

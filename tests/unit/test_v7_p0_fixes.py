@@ -320,7 +320,10 @@ def test_lsp_manager_syncs_did_open_once_then_did_change_and_closes(tmp_path: Pa
 
 
 def test_cli_sandbox_flags_on_exec_resume_and_tui() -> None:
+    import re
+
     for cmd in ("exec", "resume", "tui"):
         res = runner.invoke(app, [cmd, "--help"])
-        assert res.exit_code == 0, res.stdout
-        assert "--sandbox" in res.stdout
+        plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res.stdout)
+        assert res.exit_code == 0, plain
+        assert "--sandbox" in plain

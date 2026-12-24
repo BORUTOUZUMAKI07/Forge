@@ -281,9 +281,14 @@ def test_live_wiring_of_mcp_docker_subagent_and_router_tools(tmp_path: Path) -> 
     assert any(t["name"] == "read_file" for t in ant_tools)
 
     # 5. CLI flags exposed cleanly
+    import re
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
     cli = CliRunner()
     run_help = cli.invoke(app, ["run", "--help"])
-    assert "--sandbox" in run_help.output
-    assert "--mcp-cmd" in run_help.output
+    plain_run_help = ansi_re.sub("", run_help.output)
+    assert "--sandbox" in plain_run_help
+    assert "--mcp-cmd" in plain_run_help
     tui_help = cli.invoke(app, ["tui", "--help"])
-    assert "--fullscreen" in tui_help.output
+    plain_tui_help = ansi_re.sub("", tui_help.output)
+    assert "--fullscreen" in plain_tui_help
