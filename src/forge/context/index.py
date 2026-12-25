@@ -17,22 +17,6 @@ from forge.context.polyglot import POLYGLOT_EXTS, extract_polyglot_facts
 from forge.safety.path_policy import is_sensitive_read_path
 from forge.safety.redact import redact_text
 
-_IGNORED_DIRS: frozenset[str] = frozenset(
-    {
-        ".git",
-        ".forge",
-        ".venv",
-        "venv",
-        "node_modules",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        "dist",
-        "build",
-    }
-)
-
 _INDEX_SCHEMA_VERSION = "1"
 _MAX_FILE_BYTES = 512_000
 DEFAULT_MAX_INDEX_FILES = 10_000
@@ -386,6 +370,8 @@ class CodeIndex:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA busy_timeout=15000;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA temp_store=MEMORY;")
+        self._conn.execute("PRAGMA cache_size=-32000;")
         self._conn.executescript(_BASE_SCHEMA_SQL)
         self._fts_enabled = self._init_fts()
         self._conn.execute(
@@ -420,7 +406,9 @@ class CodeIndex:
         self.close()
 
     def _iter_repo_files(self) -> tuple[dict[str, Path], bool]:
-        skip_dirs = set(_IGNORED_DIRS) | {self.forge_dir.split("/")[0]}
+        from forge.tools.base import IGNORED_DIRS
+
+        skip_dirs = set(IGNORED_DIRS) | {self.forge_dir.split("/")[0]}
         gi_rules = _load_gitignore_rules(self.repo_root)
         found: dict[str, Path] = {}
         truncated = False
@@ -435,13 +423,14 @@ class CodeIndex:
                 kept_dirs.append(d)
             dirnames[:] = kept_dirs
             for fname in sorted(filenames):
-                full = Path(dirpath) / fname
-                if full.suffix.lower() not in _TEXT_EXTS:
+                _, ext = os.path.splitext(fname)
+                if ext.lower() not in _TEXT_EXTS:
                     continue
-                rel = os.path.relpath(full, self.repo_root).replace("\\", "/")
+                full_str = os.path.join(dirpath, fname)
+                rel = os.path.relpath(full_str, self.repo_root).replace("\\", "/")
                 if is_sensitive_read_path(rel) or _is_gitignored(rel, is_dir=False, rules=gi_rules):
                     continue
-                found[rel] = full
+                found[rel] = Path(full_str)
                 if len(found) >= self.max_files:
                     truncated = True
                     return found, truncated

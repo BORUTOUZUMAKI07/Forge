@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import re
 import shutil
 import subprocess
 import threading
@@ -21,14 +23,80 @@ def _norm_uri(uri: str) -> str:
     return unquote(uri).replace("\\", "/").lower()
 
 
-DEFAULT_LSP_SERVERS: dict[str, list[str]] = {
-    ".py": ["pyright-langserver", "--stdio"],
-    ".ts": ["typescript-language-server", "--stdio"],
-    ".tsx": ["typescript-language-server", "--stdio"],
-    ".js": ["typescript-language-server", "--stdio"],
-    ".go": ["gopls"],
-    ".rs": ["rust-analyzer"],
+LANGUAGE_IDS: dict[str, str] = {
+    ".py": "python",
+    ".pyi": "python",
+    ".ts": "typescript",
+    ".tsx": "typescriptreact",
+    ".js": "javascript",
+    ".jsx": "javascriptreact",
+    ".mjs": "javascript",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".c": "c",
+    ".h": "cpp",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".hpp": "cpp",
+    ".cs": "csharp",
+    ".php": "php",
+    ".swift": "swift",
+    ".rb": "ruby",
+    ".ex": "elixir",
+    ".exs": "elixir",
 }
+
+DEFAULT_LSP_SERVERS: dict[str, tuple[list[str], ...]] = {
+    ".py": (["pyright-langserver", "--stdio"], ["pylsp"]),
+    ".pyi": (["pyright-langserver", "--stdio"], ["pylsp"]),
+    ".ts": (["typescript-language-server", "--stdio"],),
+    ".tsx": (["typescript-language-server", "--stdio"],),
+    ".js": (["typescript-language-server", "--stdio"],),
+    ".jsx": (["typescript-language-server", "--stdio"],),
+    ".mjs": (["typescript-language-server", "--stdio"],),
+    ".go": (["gopls"],),
+    ".rs": (["rust-analyzer"],),
+    ".java": (["jdtls"],),
+    ".kt": (["kotlin-language-server"],),
+    ".c": (["clangd"],),
+    ".h": (["clangd"],),
+    ".cc": (["clangd"],),
+    ".cpp": (["clangd"],),
+    ".hpp": (["clangd"],),
+    ".cs": (["csharp-ls"], ["omnisharp", "-lsp"]),
+    ".php": (["intelephense", "--stdio"], ["phpactor", "language-server"]),
+    ".swift": (["sourcekit-lsp"],),
+    ".rb": (["ruby-lsp"], ["solargraph", "stdio"]),
+    ".ex": (["elixir-ls"],),
+    ".exs": (["elixir-ls"],),
+}
+
+_WIN_CMD_SCRIPT_RE = re.compile(r'"%dp0%\\([^"]+\.(?:c|m)?js)"', re.IGNORECASE)
+
+
+def _unwrap_windows_shim(resolved: str, args: list[str]) -> list[str]:
+    """Unwrap npm `.ps1`/`.cmd` shims on Windows to `[node, script, ...]` for reliable stdio."""
+    low = resolved.lower()
+    if low.endswith(".ps1"):
+        cmd_sibling = Path(resolved).with_suffix(".cmd")
+        if cmd_sibling.is_file():
+            resolved = str(cmd_sibling)
+            low = resolved.lower()
+    if low.endswith(".cmd"):
+        node_bin = shutil.which("node")
+        if node_bin:
+            try:
+                text = Path(resolved).read_text(encoding="utf-8", errors="ignore")
+                match = _WIN_CMD_SCRIPT_RE.search(text)
+                if match:
+                    script_path = Path(resolved).parent / match.group(1)
+                    if script_path.is_file():
+                        return [node_bin, str(script_path), *args]
+            except OSError:
+                pass
+    return [resolved, *args]
 
 
 def encode_lsp_message(payload: dict[str, Any]) -> bytes:
@@ -112,38 +180,32 @@ class LSPClient:
                         self._cond.notify_all()
 
     @staticmethod
-    def detect_server_for_suffix(suffix: str) -> list[str] | None:
-        cmd = DEFAULT_LSP_SERVERS.get(suffix.lower())
-        if not cmd:
+    def detect_server_for_suffix(suffix: str, *, repo_root: Path | None = None) -> list[str] | None:
+        candidates = DEFAULT_LSP_SERVERS.get(suffix.lower())
+        if not candidates:
             return None
-        resolved = shutil.which(cmd[0])
-        if not resolved:
-            return None
-        # On Windows, npm installs `.ps1` + `.cmd` shims; unwrap to `[node, script]` for reliable stdio.
-        if resolved.lower().endswith(".ps1"):
-            cmd_sibling = Path(resolved).with_suffix(".cmd")
-            if cmd_sibling.is_file():
-                resolved = str(cmd_sibling)
-        if resolved.lower().endswith(".cmd"):
-            node_bin = shutil.which("node")
-            if node_bin:
-                try:
-                    text = Path(resolved).read_text(encoding="utf-8", errors="ignore")
-                    import re
+        search_path: str | None = None
+        if repo_root is not None:
+            from forge.tools.shell import build_sanitized_env
 
-                    match = re.search(r'"%dp0%\\([^"]+\.(?:c|m)?js)"', text, re.IGNORECASE)
-                    if match:
-                        script_path = Path(resolved).parent / match.group(1)
-                        if script_path.is_file():
-                            return [node_bin, str(script_path), *cmd[1:]]
-                except OSError:
-                    pass
-        return [resolved, *cmd[1:]]
+            base_path = build_sanitized_env(cwd=repo_root).get("PATH", "")
+            node_bin = repo_root / "node_modules" / ".bin"
+            if node_bin.is_dir() and base_path:
+                search_path = f"{node_bin}{os.pathsep}{base_path}"
+            elif node_bin.is_dir():
+                search_path = str(node_bin)
+            else:
+                search_path = base_path or None
+        for cmd in candidates:
+            resolved = shutil.which(cmd[0], path=search_path)
+            if resolved:
+                return _unwrap_windows_shim(resolved, cmd[1:])
+        return None
 
     def start(self) -> dict[str, Any]:
         from forge.tools.shell import build_sanitized_env
 
-        env = build_sanitized_env()
+        env = build_sanitized_env(cwd=self.root_path)
         # Preserve npm global dir / APPDATA on Windows so `.cmd` shims locate node scripts.
         self._closed = False
         self._proc = subprocess.Popen(
@@ -303,14 +365,44 @@ class LSPClient:
 
 
 def get_symbols_with_fallback(repo_root: Path, rel_path: str) -> dict[str, Any]:
-    """Return symbol info using AST for Python (or detected LSP metadata)."""
+    """Return symbol info via Python AST or hybrid polyglot analyzer across all 13 languages."""
+    from forge.context.polyglot import POLYGLOT_EXTS, extract_polyglot_facts
+
     full = (repo_root / rel_path).resolve()
-    if rel_path.endswith((".py", ".pyi")) and full.is_file():
+    if not full.is_file():
+        return {"engine": "unavailable", "path": rel_path, "symbols": []}
+    suffix = full.suffix.lower()
+    if suffix in {".py", ".pyi"}:
         from forge.context.symbols import extract_python_symbols
 
         text = full.read_text(encoding="utf-8", errors="replace")
         return {"engine": "ast", **extract_python_symbols(text, rel_path=rel_path).model_dump()}
-    server = LSPClient.detect_server_for_suffix(full.suffix)
+
+    server = LSPClient.detect_server_for_suffix(suffix, repo_root=repo_root)
+    if suffix in POLYGLOT_EXTS:
+        text = full.read_text(encoding="utf-8", errors="replace")
+        p_syms, p_imps, p_edges, _ = extract_polyglot_facts(rel_path, suffix, text)
+        out: dict[str, Any] = {
+            "engine": "lexical_degraded",
+            "path": rel_path,
+            "language": LANGUAGE_IDS.get(suffix, suffix.lstrip(".")),
+            "imports": sorted({i[1] for i in p_imps})[:40],
+            "call_count": len(p_edges),
+            "symbols": [
+                {
+                    "name": s[1],
+                    "qualname": s[2],
+                    "kind": s[3],
+                    "line": s[4],
+                    "end_line": s[5],
+                    "signature": s[6],
+                }
+                for s in p_syms[:120]
+            ],
+        }
+        if server is not None:
+            out["lsp_server"] = server[0]
+        return out
     if server is None:
         return {"engine": "unavailable", "path": rel_path, "symbols": []}
     return {"engine": "lsp_available", "server": server[0], "path": rel_path, "symbols": []}

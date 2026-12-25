@@ -8,17 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from forge.lsp.client import LSPClient
-
-_LANGUAGE_IDS: dict[str, str] = {
-    ".py": "python",
-    ".pyi": "python",
-    ".ts": "typescript",
-    ".tsx": "typescriptreact",
-    ".js": "javascript",
-    ".go": "go",
-    ".rs": "rust",
-}
+from forge.lsp.client import LANGUAGE_IDS, LSPClient
 
 
 class LSPDiagnostic(BaseModel):
@@ -45,6 +35,9 @@ class LSPManager:
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root.resolve()
         self._clients: dict[str, LSPClient] = {}
+        self._clients_by_server: dict[tuple[str, ...], LSPClient] = {}
+        self._unavailable_suffixes: set[str] = set()
+        self._failed_cmds: set[tuple[str, ...]] = set()
         self._doc_versions: dict[str, int] = {}
         self._open_paths: dict[str, tuple[LSPClient, Path]] = {}
 
@@ -63,15 +56,31 @@ class LSPManager:
         key = suffix.lower()
         if key in self._clients:
             return self._clients[key]
-        cmd = LSPClient.detect_server_for_suffix(key)
-        if cmd is None:
+        if key in self._unavailable_suffixes:
             return None
+        cmd = LSPClient.detect_server_for_suffix(key, repo_root=self.repo_root)
+        if cmd is None:
+            self._unavailable_suffixes.add(key)
+            return None
+        cmd_key = tuple(cmd)
+        if cmd_key in self._failed_cmds:
+            self._unavailable_suffixes.add(key)
+            return None
+        # Share one LSPClient process across suffixes served by the same binary
+        # (e.g. .ts/.tsx/.js/.jsx -> typescript-language-server, .c/.h/.cpp -> clangd).
+        existing = self._clients_by_server.get(cmd_key)
+        if existing is not None:
+            self._clients[key] = existing
+            return existing
         client = LSPClient(cmd, root_path=self.repo_root)
         try:
             client.start()
         except Exception:
             client.close()
+            self._failed_cmds.add(cmd_key)
+            self._unavailable_suffixes.add(key)
             return None
+        self._clients_by_server[cmd_key] = client
         self._clients[key] = client
         return client
 
@@ -110,7 +119,7 @@ class LSPManager:
                     return LSPDiagnosticsReport(engine="unavailable")
             return LSPDiagnosticsReport(engine="unavailable")
 
-        lang_id = _LANGUAGE_IDS.get(suffix, "plaintext")
+        lang_id = LANGUAGE_IDS.get(suffix, "plaintext")
         text = full.read_text(encoding="utf-8", errors="replace")
         uri = full.as_uri()
         since_ver = client.diagnostics_version(uri) if hasattr(client, "diagnostics_version") else 0
@@ -151,7 +160,7 @@ class LSPManager:
         suffix = full.suffix.lower()
         client = self._get_or_start(suffix)
         if client is not None:
-            lang_id = _LANGUAGE_IDS.get(suffix, "plaintext")
+            lang_id = LANGUAGE_IDS.get(suffix, "plaintext")
             text = full.read_text(encoding="utf-8", errors="replace")
             try:
                 self._sync_document(client, full, lang_id, text)
@@ -172,6 +181,29 @@ class LSPManager:
                 "engine": "ast_degraded",
                 **extract_python_symbols(text, rel_path=rel_path).model_dump(),
             }
+        from forge.context.polyglot import POLYGLOT_EXTS, extract_polyglot_facts
+
+        if suffix in POLYGLOT_EXTS:
+            text = full.read_text(encoding="utf-8", errors="replace")
+            p_syms, p_imps, p_edges, _ = extract_polyglot_facts(rel_path, suffix, text)
+            return {
+                "engine": "lexical_degraded",
+                "path": rel_path,
+                "language": LANGUAGE_IDS.get(suffix, suffix.lstrip(".")),
+                "imports": sorted({i[1] for i in p_imps})[:40],
+                "call_count": len(p_edges),
+                "symbols": [
+                    {
+                        "name": s[1],
+                        "qualname": s[2],
+                        "kind": s[3],
+                        "line": s[4],
+                        "end_line": s[5],
+                        "signature": s[6],
+                    }
+                    for s in p_syms[:120]
+                ],
+            }
         return {"engine": "unavailable", "path": rel_path, "symbols": []}
 
     def close(self) -> None:
@@ -180,7 +212,15 @@ class LSPManager:
                 client.did_close(path)
         self._open_paths.clear()
         self._doc_versions.clear()
-        for client in self._clients.values():
+        seen: set[int] = set()
+        for client in (*self._clients_by_server.values(), *self._clients.values()):
+            cid = id(client)
+            if cid in seen:
+                continue
+            seen.add(cid)
             with contextlib.suppress(Exception):
                 client.close()
+        self._clients_by_server.clear()
         self._clients.clear()
+        self._unavailable_suffixes.clear()
+        self._failed_cmds.clear()

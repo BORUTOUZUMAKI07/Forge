@@ -26,10 +26,15 @@ _EXT_LANG_MAP: dict[str, str] = {
     ".kt": "Kotlin",
     ".c": "C",
     ".h": "C/C++",
+    ".cc": "C++",
     ".cpp": "C++",
+    ".hpp": "C++",
     ".cs": "C#",
+    ".swift": "Swift",
     ".rb": "Ruby",
     ".php": "PHP",
+    ".ex": "Elixir",
+    ".exs": "Elixir",
     ".sql": "SQL",
     ".sh": "Shell",
     ".ps1": "PowerShell",
@@ -54,6 +59,14 @@ _KEY_CONFIG_NAMES: frozenset[str] = frozenset(
         "pnpm-lock.yaml",
         "go.mod",
         "Cargo.toml",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "CMakeLists.txt",
+        "Gemfile",
+        "composer.json",
+        "Package.swift",
+        "mix.exs",
         "Makefile",
         "AGENTS.md",
         "README.md",
@@ -112,14 +125,15 @@ def build_repo_map(repo_root: Path, *, max_files: int = 400) -> RepoMap:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
         for fname in sorted(filenames):
-            full = Path(dirpath) / fname
-            rel = full.relative_to(root).as_posix()
+            full_str = os.path.join(dirpath, fname)
+            rel = os.path.relpath(full_str, root).replace("\\", "/")
             if is_sensitive_read_path(rel):
                 continue
             files.append(rel)
             if fname in _KEY_CONFIG_NAMES or fname.upper() in {"AGENTS.MD", "README.MD"}:
                 key_configs.append(rel)
-            lang = _EXT_LANG_MAP.get(full.suffix.lower())
+            _, ext = os.path.splitext(fname)
+            lang = _EXT_LANG_MAP.get(ext.lower())
             if lang:
                 lang_counts[lang] += 1
             if len(files) >= max_files:

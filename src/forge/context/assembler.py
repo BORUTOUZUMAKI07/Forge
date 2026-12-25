@@ -7,6 +7,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from forge.context.index import CodeIndex
+from forge.context.polyglot import POLYGLOT_EXTS
 from forge.context.ranking import (
     PRIORITY_ERROR,
     PRIORITY_GIT,
@@ -177,7 +178,9 @@ class ContextAssembler:
             if rel.endswith((".lock", ".png", ".jpg", ".gif", ".ico", ".pdf", ".zip")):
                 continue
             score = score_path_relevance(rel, keywords) + search_hit_files.get(rel, 0.0)
-            if rel.endswith((".py", ".ts", ".tsx", ".js", ".go", ".rs")):
+            dot = rel.rfind(".")
+            ext = rel[dot:].lower() if dot >= 0 else ""
+            if ext in {".py", ".pyi"} or ext in POLYGLOT_EXTS:
                 score += 0.5
             candidate_scores.append((score, rel))
 

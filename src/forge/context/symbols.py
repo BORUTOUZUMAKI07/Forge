@@ -110,17 +110,23 @@ def extract_python_symbols(source: str, *, rel_path: str) -> FileSymbols:
 
 
 def build_symbol_outline(repo_root: Path, rel_paths: list[str], *, max_files: int = 20) -> str:
-    """Build a compact AST symbol outline for relevant Python files."""
+    """Build a compact hybrid symbol outline across Python (AST) and 12 polyglot languages."""
+    from forge.context.polyglot import POLYGLOT_EXTS, extract_polyglot_facts
+
     sections: list[str] = []
     root = repo_root.resolve()
     count = 0
     for rel in rel_paths:
         if count >= max_files:
             break
-        if not rel.endswith(".py") or is_sensitive_read_path(rel):
+        if is_sensitive_read_path(rel):
             continue
         full = root / rel
         if not full.is_file():
+            continue
+        suffix = full.suffix.lower()
+        is_py = suffix in {".py", ".pyi"}
+        if not is_py and suffix not in POLYGLOT_EXTS:
             continue
         try:
             with full.open("rb") as fh:
@@ -130,8 +136,19 @@ def build_symbol_outline(repo_root: Path, rel_paths: list[str], *, max_files: in
             source = raw.decode("utf-8", errors="replace")
         except OSError:
             continue
-        parsed = extract_python_symbols(source, rel_path=rel)
-        if parsed.symbols:
-            sections.append(parsed.to_compact_text())
-            count += 1
+        if is_py:
+            parsed = extract_python_symbols(source, rel_path=rel)
+            if parsed.symbols:
+                sections.append(parsed.to_compact_text())
+                count += 1
+        else:
+            p_syms, _, _, _ = extract_polyglot_facts(rel, suffix, source, max_refs=1)
+            if p_syms:
+                lines = [f"{rel} ({len(p_syms)} symbols)"]
+                for sym in p_syms[:60]:
+                    lines.append(f"  L{sym[4]}-{sym[5]} {sym[3]} {sym[2]}")
+                if len(p_syms) > 60:
+                    lines.append(f"  ... ({len(p_syms) - 60} more symbols)")
+                sections.append("\n".join(lines))
+                count += 1
     return "\n".join(sections)

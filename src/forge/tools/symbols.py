@@ -14,7 +14,7 @@ class GetSymbolsTool(Tool):
     name = "get_symbols"
     description = (
         "Extract classes, functions, methods, line ranges, and imports "
-        "(AST for Python; detects installed LSP servers for other languages)."
+        "(Python AST, live LSP when installed, or scope-tracked lexical analyzer across 12 other languages)."
     )
     mutating = False
 
