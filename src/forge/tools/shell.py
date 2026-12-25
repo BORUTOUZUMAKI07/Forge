@@ -472,7 +472,7 @@ class RunCommandTool(Tool):
         if not command:
             return ToolResult(ok=False, error="cmd is required")
         raw_cwd = str(args.get("cwd") or ".")
-        timeout = min(float(args.get("timeout_seconds") or 120), 600.0)
+        timeout = max(1.0, min(float(args.get("timeout_seconds") or 120), 600.0))
 
         resolved_cwd = ctx.jail.resolve(raw_cwd, must_exist=True)
         if not resolved_cwd.is_dir():
@@ -517,9 +517,13 @@ class RunCommandTool(Tool):
             ok=execution.exit_code == 0 and not execution.timed_out,
             data=execution.model_dump(),
             error=(
-                f"Command exited with code {execution.exit_code}"
-                if execution.exit_code != 0
-                else None
+                f"Command timed out after {timeout:.0f}s"
+                if execution.timed_out
+                else (
+                    f"Command exited with code {execution.exit_code}"
+                    if execution.exit_code != 0
+                    else None
+                )
             ),
             meta=ToolMeta(truncated=execution.truncated),
         )

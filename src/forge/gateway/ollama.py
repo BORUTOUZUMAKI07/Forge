@@ -88,7 +88,7 @@ class OllamaProvider(ModelProvider):
 
         try:
             data = resp.json()
-            text = str(data["message"]["content"])
+            text = str(data["message"].get("content") or "")
         except Exception as exc:
             raise ProviderError(
                 f"ollama returned malformed response JSON: {exc}",

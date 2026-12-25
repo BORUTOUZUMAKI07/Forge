@@ -201,7 +201,7 @@ _SAFE_EXACT_PREFIXES: tuple[tuple[str, ...], ...] = (
 )
 
 # Shell chaining operators that prevent naive single-command prefix approval.
-_CHAIN_OPERATORS = re.compile(r"(?:&&|\|\||[;\|`]|>\s*/|\$\()")
+_CHAIN_OPERATORS = re.compile(r"(?:&&|\|\||[;\|`\r\n]|>\s*/|<\(|>\(|(?<![\w\\])\$\()")
 
 
 def _tokenize_command(cmd: str) -> list[str]:
@@ -236,10 +236,12 @@ def classify_command(
                 return CommandClass.ASK, "network command (enabled, still requires approval)"
             return CommandClass.ASK, reason
 
-    # 4. If chained/piped, classify conservatively as ASK unless every segment is safe.
+    # 4. Reject multiline commands or compound/piped shell constructs conservatively.
+    if "\n" in stripped or "\r" in stripped:
+        return CommandClass.ASK, "multi-line shell command requires approval"
     if _CHAIN_OPERATORS.search(stripped):
         segments = re.split(r"&&|\|\||;", stripped)
-        if len(segments) > 1 and not re.search(r"[|`]|>\s*/|\$\(", stripped):
+        if len(segments) > 1 and not re.search(r"[|`]|>\s*/|<\(|>\(|\$\(", stripped):
             all_safe = True
             for seg in segments:
                 seg_cls, _ = classify_command(seg, allow_network_commands=allow_network_commands)
@@ -300,7 +302,13 @@ def evaluate_command_policy(
                 requires_approval=False,
                 reason=f"[{perm.rule_source}] {perm.reason}",
             )
-        if perm.effect == "allow" and perm.rule_source != "default":
+        # Never let a wildcard allow rule bypass ASK mode or static ASK/compound checks.
+        if (
+            perm.effect == "allow"
+            and perm.rule_source != "default"
+            and mode != RunMode.ASK
+            and cmd_class == CommandClass.SAFE
+        ):
             return PolicyDecision(
                 command_class=CommandClass.SAFE,
                 allowed=True,

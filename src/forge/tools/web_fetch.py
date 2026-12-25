@@ -24,7 +24,8 @@ ALLOWED_PORTS: frozenset[int] = frozenset({80, 443})
 def _is_disallowed_ip(ip_str: str) -> bool:
     ip = ipaddress.ip_address(ip_str)
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_reserved
@@ -46,7 +47,8 @@ def validate_public_url(url: str) -> str:
     hostname = parsed.hostname
     if not hostname:
         raise PolicyError("web_fetch URL is missing hostname.")
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = parsed.port if parsed.port is not None else default_port
     if port not in ALLOWED_PORTS:
         raise PolicyError(f"web_fetch only allows ports {sorted(ALLOWED_PORTS)} (got {port}).")
     lowered = hostname.lower()
@@ -89,7 +91,7 @@ def _build_pinned_request(url: str, pinned_ip: str) -> tuple[str, dict[str, str]
     parsed = urlparse(url)
     hostname = parsed.hostname or ""
     default_port = 443 if parsed.scheme == "https" else 80
-    port = parsed.port or default_port
+    port = parsed.port if parsed.port is not None else default_port
     host_header = hostname if port == default_port else f"{hostname}:{port}"
 
     ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
@@ -170,7 +172,7 @@ def fetch_public_url(
 
 
 def _html_to_text(raw: str) -> str:
-    cleaned = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw)
+    cleaned = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", raw)
     cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
@@ -198,7 +200,9 @@ class WebFetchTool(Tool):
         url = str(args.get("url", "")).strip()
         if not url:
             return ToolResult(ok=False, error="url is required")
-        max_chars = min(int(args.get("max_chars") or ctx.max_output_chars), ctx.max_output_chars)
+        max_chars = max(
+            1, min(int(args.get("max_chars") or ctx.max_output_chars), ctx.max_output_chars)
+        )
 
         final_url, status_code, content_type, body = fetch_public_url(url)
         raw_text = body.decode("utf-8", errors="replace")

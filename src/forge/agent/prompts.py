@@ -143,7 +143,8 @@ def parse_agent_action(
                     has_diff = bool(data.get("unified_diff"))
                     has_write = bool(data.get("file_path")) and data.get("file_content") is not None
                     has_plan = bool(data.get("plan"))
-                    if sum((has_diff, has_write, has_plan)) > 1:
+                    has_tools = bool(data.get("tool_calls"))
+                    if sum((has_diff, has_write, has_plan, has_tools)) > 1:
                         raise ValueError("Ambiguous action payload: multiple action fields set.")
                     if has_diff:
                         data["action"] = "apply_patch"
@@ -151,6 +152,8 @@ def parse_agent_action(
                         data["action"] = "write_file"
                     elif has_plan:
                         data["action"] = "plan"
+                    elif has_tools:
+                        data["action"] = "tool_calls"
                     else:
                         data["action"] = "fail"
                 action = AgentAction.model_validate(data)

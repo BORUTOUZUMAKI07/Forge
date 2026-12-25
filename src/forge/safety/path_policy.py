@@ -37,6 +37,7 @@ _DENY_READ_BASENAMES: tuple[str, ...] = (
     "secrets.yml",
     "secrets.json",
     "secrets.toml",
+    "mcp_tokens.json",
 )
 
 _ALLOW_READ_EXACT_BASENAMES: frozenset[str] = frozenset(
@@ -49,17 +50,19 @@ _ALLOW_READ_EXACT_BASENAMES: frozenset[str] = frozenset(
 
 _DENY_READ_DIR_PARTS: frozenset[str] = frozenset({".ssh", ".aws", ".gnupg"})
 
-_DENY_WRITE_DIR_PARTS: frozenset[str] = frozenset({".git", ".forge"})
+_DENY_WRITE_DIR_PARTS: frozenset[str] = frozenset({".git", ".forge", ".ssh", ".aws", ".gnupg"})
 
-_DENY_WRITE_BASENAMES: tuple[str, ...] = (
-    ".env",
-    ".env.*",
-    "*.pem",
-    "*.key",
-    "id_rsa",
-    "id_rsa.*",
-    "id_ed25519",
-    "id_ed25519.*",
+_DENY_WRITE_BASENAMES: tuple[str, ...] = _DENY_READ_BASENAMES
+
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
 )
 
 LOCKFILE_BASENAMES: frozenset[str] = frozenset(
@@ -81,12 +84,22 @@ LOCKFILE_BASENAMES: frozenset[str] = frozenset(
 
 def validate_session_id(session_id: str) -> str:
     """Validate that a session ID is safe for SQLite keys and trace filenames."""
-    if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(session_id):
+    if (
+        not isinstance(session_id, str)
+        or not SESSION_ID_RE.fullmatch(session_id)
+        or session_id.lower() in _WINDOWS_RESERVED_NAMES
+    ):
         raise ConfigError(
             f"Invalid session ID: {session_id!r}",
             hint="Session IDs must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
         )
     return session_id
+
+
+def _clean_segment(segment: str) -> str:
+    """Strip Windows NTFS alternate-data-stream suffixes and trailing dots/spaces."""
+    cleaned = segment.split(":", 1)[0].rstrip(" .")
+    return cleaned.lower()
 
 
 def _normalize_rel(rel_path: str | Path) -> str:
@@ -102,14 +115,14 @@ def is_sensitive_read_path(rel_path: str | Path) -> bool:
     if not norm:
         return False
     posix = PurePosixPath(norm)
-    parts_low = [p.lower() for p in posix.parts]
-    name_low = posix.name.lower()
-
-    if name_low in _ALLOW_READ_EXACT_BASENAMES:
-        return False
+    parts_low = [_clean_segment(p) for p in posix.parts]
+    name_low = _clean_segment(posix.name)
 
     if any(part in _DENY_READ_DIR_PARTS for part in parts_low):
         return True
+
+    if name_low in _ALLOW_READ_EXACT_BASENAMES:
+        return False
 
     return any(fnmatch.fnmatch(name_low, pattern) for pattern in _DENY_READ_BASENAMES)
 
@@ -122,8 +135,8 @@ def is_protected_write_path(
     if not norm:
         return True, "empty target path"
     posix = PurePosixPath(norm)
-    parts_low = [p.lower() for p in posix.parts]
-    name_low = posix.name.lower()
+    parts_low = [_clean_segment(p) for p in posix.parts]
+    name_low = _clean_segment(posix.name)
 
     for part in parts_low:
         if part in _DENY_WRITE_DIR_PARTS:

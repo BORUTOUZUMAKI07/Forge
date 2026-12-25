@@ -57,6 +57,10 @@ class MCPToolAdapter(Tool):
             result = self._invoke(self._client, args)
         else:
             result = self._client.call_tool(self._remote_name, args)
+        if isinstance(result, dict) and result.get("isError") is True:
+            content = result.get("content")
+            err_msg = str(content)[:400] if content else "MCP tool reported isError=true"
+            return ToolResult(ok=False, data=result, error=err_msg)
         return ToolResult(ok=True, data=result)
 
 

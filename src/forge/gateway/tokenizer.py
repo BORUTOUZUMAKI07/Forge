@@ -35,6 +35,7 @@ def _load_tiktoken_encoding(model: str) -> Any | None:
         try:
             enc = tiktoken.get_encoding("cl100k_base")
         except Exception:
+            _TIKTOKEN_MISSING = True
             return None
     _TIKTOKEN_CACHE[cache_key] = enc
     return enc

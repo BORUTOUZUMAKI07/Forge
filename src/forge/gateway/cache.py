@@ -112,8 +112,9 @@ class ResponseCache:
                 self.misses += 1
                 return None
             resp = ModelResponse.model_validate_json(path.read_text(encoding="utf-8"))
-            # Touch mtime for LRU semantics.
-            os.utime(path, None)
+            # Touch mtime for LRU semantics without discarding a valid cached response.
+            with contextlib.suppress(OSError):
+                os.utime(path, None)
             self.hits += 1
             return resp
         except Exception:

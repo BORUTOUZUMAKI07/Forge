@@ -8,6 +8,7 @@ from typing import Any
 
 from forge.errors import PolicyError
 from forge.logging import get_logger
+from forge.safety.path_policy import assert_read_allowed
 from forge.tools.base import Tool, ToolContext, truncate_text
 from forge.types import RunMode, ToolMeta, ToolResult
 
@@ -119,6 +120,7 @@ class GitDiffTool(Tool):
         if raw_path:
             resolved = ctx.jail.resolve(str(raw_path), must_exist=False)
             rel_path = ctx.jail.relative(resolved)
+            assert_read_allowed(rel_path)
         staged = bool(args.get("staged", False))
         diff = get_git_diff_text(ctx.jail.repo_root, path=rel_path, staged=staged)
         diff_out, truncated = truncate_text(diff, ctx.max_output_chars)

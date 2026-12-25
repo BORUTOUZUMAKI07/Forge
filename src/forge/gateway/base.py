@@ -15,7 +15,7 @@ import httpx
 from forge.errors import ProviderError
 from forge.gateway.tokenizer import count_tokens as _count_tokens
 from forge.gateway.tools import ToolCall
-from forge.safety.redact import redact_text
+from forge.safety.redact import redact_obj, redact_text
 from forge.types import Message, ModelResponse
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 409, 429, 500, 502, 503, 504})
@@ -23,7 +23,8 @@ NON_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({400, 401, 402, 403, 404,
 
 _RETRY_HINT_RE = re.compile(
     r"(?:retry[-_\s]*after|retry[-_\s]*delay|retry\s+in|try\s+again\s+in)\W*"
-    r"([0-9]+(?:\.[0-9]+)?)\s*(?:s|sec|secs|seconds)?\b",
+    r"([0-9]+(?:\.[0-9]+)?)\s*(?:s|sec|secs|seconds)?\b"
+    r"(?!\s*(?:ms|msec|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\b)",
     re.IGNORECASE,
 )
 
@@ -106,9 +107,9 @@ def redact_messages(messages: Sequence[Message]) -> list[Message]:
                 {
                     **tc,
                     "arguments": (
-                        redact_text(str(tc["arguments"]))
+                        redact_text(tc["arguments"])
                         if isinstance(tc.get("arguments"), str)
-                        else tc.get("arguments")
+                        else redact_obj(tc.get("arguments"))
                     ),
                 }
                 for tc in m.tool_calls

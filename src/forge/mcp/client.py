@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import subprocess
+import threading
+import time
 from collections.abc import Sequence
 from types import TracebackType
 from typing import Any
@@ -27,74 +29,122 @@ class MCPStdioClient:
     ) -> None:
         self.command = list(command)
         self.cwd = cwd
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = max(0.5, float(timeout_seconds))
         self.env_allowlist = list(env_allowlist) if env_allowlist else None
         self._proc: subprocess.Popen[str] | None = None
         self._next_id = 1
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._responses: dict[int, dict[str, Any]] = {}
+        self._closed = False
+        self._reader_thread: threading.Thread | None = None
+
+    def _reader_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        while True:
+            try:
+                raw_line = proc.stdout.readline()
+            except Exception:
+                raw_line = ""
+            if not raw_line:
+                with self._cond:
+                    self._closed = True
+                    self._cond.notify_all()
+                return
+            try:
+                parsed = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict) or "id" not in parsed:
+                continue
+            raw_id = parsed.get("id")
+            if isinstance(raw_id, int):
+                with self._cond:
+                    self._responses[raw_id] = parsed
+                    self._cond.notify_all()
 
     def start(self) -> dict[str, Any]:
         """Launch the MCP server subprocess and perform the JSON-RPC `initialize` handshake."""
         if not self.command:
             raise ToolError("MCP server command must not be empty.")
-        env = build_sanitized_env(allow_keys=self.env_allowlist)
+        env = build_sanitized_env(allow_keys=self.env_allowlist, cwd=self.cwd)
+        self._closed = False
+        self._responses.clear()
         self._proc = subprocess.Popen(
             self.command,
             cwd=self.cwd,
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
         )
-        result = self.request(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "forge-agent", "version": "0.1.0"},
-            },
-        )
-        self._notify("notifications/initialized", {})
-        return result
+        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._reader_thread.start()
+        try:
+            result = self.request(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "forge-agent", "version": "0.1.0"},
+                },
+            )
+            self._notify("notifications/initialized", {})
+            return result
+        except Exception:
+            self.close()
+            raise
 
     def _notify(self, method: str, params: dict[str, Any]) -> None:
         if self._proc is None or self._proc.stdin is None:
             raise ToolError("MCP server is not started.")
         payload = json.dumps({"jsonrpc": "2.0", "method": method, "params": params})
-        self._proc.stdin.write(payload + "\n")
-        self._proc.stdin.flush()
+        with self._write_lock:
+            self._proc.stdin.write(payload + "\n")
+            self._proc.stdin.flush()
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Send a JSON-RPC 2.0 request and return the redacted `result` dictionary."""
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
             raise ToolError("MCP server is not started.")
-        req_id = self._next_id
-        self._next_id += 1
+        with self._lock:
+            req_id = self._next_id
+            self._next_id += 1
         message = {
             "jsonrpc": "2.0",
             "id": req_id,
             "method": method,
             "params": params or {},
         }
-        self._proc.stdin.write(json.dumps(message) + "\n")
-        self._proc.stdin.flush()
+        with self._write_lock:
+            self._proc.stdin.write(json.dumps(message) + "\n")
+            self._proc.stdin.flush()
 
-        while True:
-            raw_line = self._proc.stdout.readline()
-            if not raw_line:
-                raise ToolError(f"MCP server closed stdout while awaiting response to {method}.")
-            try:
-                parsed = json.loads(raw_line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(parsed, dict) or parsed.get("id") != req_id:
-                continue
-            if "error" in parsed and parsed["error"] is not None:
-                raise ToolError(f"MCP error for {method}: {redact_text(str(parsed['error']))}")
-            result = parsed.get("result")
-            return redact_obj(result) if isinstance(result, dict) else {"value": redact_obj(result)}
+        deadline = time.monotonic() + self.timeout_seconds
+        with self._cond:
+            while req_id not in self._responses:
+                if self._closed:
+                    raise ToolError(
+                        f"MCP server closed stdout while awaiting response to {method}."
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ToolError(
+                        f"MCP request timed out after {self.timeout_seconds:.1f}s waiting for {method}."
+                    )
+                self._cond.wait(timeout=remaining)
+            parsed = self._responses.pop(req_id)
+
+        if "error" in parsed and parsed["error"] is not None:
+            raise ToolError(f"MCP error for {method}: {redact_text(str(parsed['error']))}")
+        result = parsed.get("result")
+        return redact_obj(result) if isinstance(result, dict) else {"value": redact_obj(result)}
 
     def list_tools(self) -> list[dict[str, Any]]:
         """Query tools exposed by the connected MCP server."""
@@ -132,16 +182,28 @@ class MCPStdioClient:
         return self.start()
 
     def close(self) -> None:
-        if self._proc is None:
+        proc = self._proc
+        if proc is None:
             return
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
         with contextlib.suppress(OSError):
-            if self._proc.stdin:
-                self._proc.stdin.close()
+            if proc.stdin:
+                proc.stdin.close()
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            self._proc.terminate()
-            self._proc.wait(timeout=3.0)
-        with contextlib.suppress(OSError):
-            self._proc.kill()
+            proc.terminate()
+            proc.wait(timeout=3.0)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.kill()
+                proc.wait(timeout=1.0)
+        for pipe in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError):
+                if pipe:
+                    pipe.close()
+        if self._reader_thread is not None and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=1.0)
         self._proc = None
 
     def __enter__(self) -> MCPStdioClient:

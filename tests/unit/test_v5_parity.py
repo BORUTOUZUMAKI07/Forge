@@ -340,7 +340,7 @@ def test_forge_toml_precedence_and_secret_ignore(tmp_path: Path) -> None:
     )
     assert cfg.max_steps == 25  # env overrides forge.toml
     assert cfg.max_repairs == 5  # loaded from forge.toml
-    assert cfg.forge_mode == RunMode.AUTO
+    assert cfg.forge_mode == RunMode.EDIT  # untrusted forge.toml cannot escalate to auto mode
     assert cfg.openai_api_key is None  # secrets never loaded from forge.toml
 
 

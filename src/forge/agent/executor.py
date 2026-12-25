@@ -17,7 +17,7 @@ from forge.tools.base import ToolContext
 from forge.tools.registry import ToolRegistry
 from forge.types import AgentAction, RunMode, ToolResult
 
-_DIFF_HEADER_RE = re.compile(r"^\+\+\+\s+(?:b/)?(.+)$", re.MULTILINE)
+_DIFF_HEADER_RE = re.compile(r"^(?:---|\+\+\+)\s+(?:[ab]/)?([^\t\r\n]+)", re.MULTILINE)
 
 _READ_ONLY_TOOLS: frozenset[str] = frozenset(
     {
@@ -127,7 +127,11 @@ class ActionExecutor:
             return [("write", str(args.get("path", "")))]
         if tool_name == "apply_patch":
             diff = str(args.get("unified_diff", ""))
-            targets = [m.strip() for m in _DIFF_HEADER_RE.findall(diff) if m.strip() != "/dev/null"]
+            targets = list(
+                dict.fromkeys(
+                    m.strip() for m in _DIFF_HEADER_RE.findall(diff) if m.strip() != "/dev/null"
+                )
+            )
             return [("edit", t) for t in targets] or [("edit", "*")]
         if tool_name == "run_command":
             return [("shell", str(args.get("cmd", "")))]
@@ -158,7 +162,7 @@ class ActionExecutor:
                 )
                 self._audit.error(msg)
                 return False, msg
-            if decision.effect == "ask" and action in {"mcp", "subagent"}:
+            if decision.effect == "ask" and action != "shell":
                 if tool_ctx.explicit_approve_ask:
                     continue
                 choice = tool_ctx.approvals.approve_action(

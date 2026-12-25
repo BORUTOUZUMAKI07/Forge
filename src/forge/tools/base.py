@@ -49,7 +49,8 @@ def tail_text(text: str, max_chars: int) -> tuple[str, bool]:
         return text, False
     prefix = f"[truncated leading {len(text) - max_chars} chars] ...\n"
     keep = max(0, max_chars - len(prefix))
-    return prefix + text[-keep:], True
+    tail = text[-keep:] if keep > 0 else ""
+    return prefix + tail, True
 
 
 @dataclass

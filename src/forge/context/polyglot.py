@@ -479,6 +479,16 @@ def strip_comments_and_strings(source: str, *, suffix: str = ".ts") -> str:
                 out.append(" ")
                 i += 1
             continue
+        if ch == "'" and ext == ".rs":
+            # Rust lifetimes (`'a`, `'static`, `'_`) are not string literals.
+            # Only treat `'` as a char literal when closed as `'x'` or `'\...'`.
+            is_char_lit = (i + 2 < n and source[i + 2] == "'") or (
+                i + 1 < n and source[i + 1] == "\\"
+            )
+            if not is_char_lit:
+                out.append(ch)
+                i += 1
+                continue
         if ch in quotes:
             quote = ch
             out.append(" ")

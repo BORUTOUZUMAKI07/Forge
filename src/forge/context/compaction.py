@@ -53,7 +53,7 @@ def compact_history(
     older_count = max(0, len(history_entries) - len(recent))
 
     if remaining <= 0:
-        return header
+        return header[:max_chars] if len(header) > max_chars else header
 
     recent_block_lines: list[str] = []
     if older_count > 0:

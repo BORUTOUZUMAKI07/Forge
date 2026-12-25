@@ -139,6 +139,7 @@ class LSPClient:
         self._proc: subprocess.Popen[bytes] | None = None
         self._next_id = 1
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._responses: dict[int, dict[str, Any]] = {}
         self._diag_versions: dict[str, int] = {}
@@ -175,8 +176,13 @@ class LSPClient:
                 raw_id = msg.get("id")
                 if isinstance(raw_id, int):
                     with self._cond:
-                        res = msg.get("result")
-                        self._responses[raw_id] = res if isinstance(res, dict) else {"result": res}
+                        if "error" in msg and msg["error"] is not None:
+                            self._responses[raw_id] = {"__lsp_error__": msg["error"]}
+                        else:
+                            res = msg.get("result")
+                            self._responses[raw_id] = (
+                                res if isinstance(res, dict) else {"result": res}
+                            )
                         self._cond.notify_all()
 
     @staticmethod
@@ -214,22 +220,26 @@ class LSPClient:
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
         self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
         self._reader_thread.start()
-        init_result = self.request(
-            "initialize",
-            {
-                "processId": None,
-                "rootUri": self.root_path.as_uri(),
-                "capabilities": {},
-            },
-        )
-        # LSP spec requires sending `initialized` notification after `initialize` response.
-        with contextlib.suppress(Exception):
-            self.notify("initialized", {})
-        return init_result
+        try:
+            init_result = self.request(
+                "initialize",
+                {
+                    "processId": None,
+                    "rootUri": self.root_path.as_uri(),
+                    "capabilities": {},
+                },
+            )
+            # LSP spec requires sending `initialized` notification after `initialize` response.
+            with contextlib.suppress(Exception):
+                self.notify("initialized", {})
+            return init_result
+        except Exception:
+            self.close()
+            raise
 
     def request(
         self,
@@ -243,12 +253,12 @@ class LSPClient:
         with self._lock:
             req_id = self._next_id
             self._next_id += 1
-        self._proc.stdin.write(
-            encode_lsp_message(
-                {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
-            )
+        frame = encode_lsp_message(
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
         )
-        self._proc.stdin.flush()
+        with self._write_lock:
+            self._proc.stdin.write(frame)
+            self._proc.stdin.flush()
         deadline = time.monotonic() + max(0.1, timeout_seconds)
         with self._cond:
             while req_id not in self._responses:
@@ -258,7 +268,10 @@ class LSPClient:
                 if remaining <= 0:
                     raise ToolError(f"LSP request timed out waiting for {method}.")
                 self._cond.wait(timeout=remaining)
-            return self._responses.pop(req_id)
+            payload = self._responses.pop(req_id)
+        if "__lsp_error__" in payload:
+            raise ToolError(f"LSP error for {method}: {payload['__lsp_error__']}")
+        return payload
 
     def diagnostics_version(self, uri: str) -> int:
         """Return monotonic update counter for `publishDiagnostics` events on `uri`."""
@@ -285,10 +298,10 @@ class LSPClient:
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         if self._proc is None or self._proc.stdin is None:
             raise ToolError("LSP server is not started.")
-        self._proc.stdin.write(
-            encode_lsp_message({"jsonrpc": "2.0", "method": method, "params": params or {}})
-        )
-        self._proc.stdin.flush()
+        frame = encode_lsp_message({"jsonrpc": "2.0", "method": method, "params": params or {}})
+        with self._write_lock:
+            self._proc.stdin.write(frame)
+            self._proc.stdin.flush()
 
     def did_open(self, file_path: Path, language_id: str, text: str) -> None:
         self.notify(
@@ -332,22 +345,32 @@ class LSPClient:
         return []
 
     def close(self) -> None:
-        if self._proc is None:
+        proc = self._proc
+        if proc is None:
             return
         with contextlib.suppress(Exception):
-            self.request("shutdown", {})
+            self.request("shutdown", {}, timeout_seconds=2.0)
+        with contextlib.suppress(Exception):
+            self.notify("exit", {})
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
         with contextlib.suppress(OSError):
-            if self._proc.stdin:
-                self._proc.stdin.close()
+            if proc.stdin:
+                proc.stdin.close()
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            self._proc.terminate()
-            self._proc.wait(timeout=2.0)
-        with contextlib.suppress(OSError):
-            self._proc.kill()
-        for pipe in (self._proc.stdout, self._proc.stderr):
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.kill()
+                proc.wait(timeout=1.0)
+        for pipe in (proc.stdout, proc.stderr):
             with contextlib.suppress(OSError):
                 if pipe:
                     pipe.close()
+        if self._reader_thread is not None and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=1.0)
         self._proc = None
 
     def __enter__(self) -> LSPClient:

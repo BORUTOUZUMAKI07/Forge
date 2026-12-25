@@ -66,7 +66,8 @@ def test_os_sandbox_command_builders(tmp_path: Path) -> None:
     seatbelt = build_os_sandbox_command("pytest -q", repo_root=tmp_path, backend="sandbox-exec")
     assert seatbelt is not None
     assert seatbelt[0] == "sandbox-exec"
-    assert "(deny network*)" in seatbelt[2]
+    assert "-D" in seatbelt and any(p.startswith("ROOT=") for p in seatbelt)
+    assert "(deny network*)" in seatbelt[seatbelt.index("-p") + 1]
 
     assert build_os_sandbox_command("pytest -q", repo_root=tmp_path, backend="none") is None
 

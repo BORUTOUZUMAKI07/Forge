@@ -1680,14 +1680,18 @@ def review(
         )
         return proc.stdout if proc.returncode == 0 else ""
 
-    status_out = _git("status", "--short").strip()
-    changed_names = [
-        line[3:].strip().replace("\\", "/")
-        for line in status_out.splitlines()
-        if len(line) > 3
-        and not line[3:].strip().replace("\\", "/").startswith(".forge/")
-        and not is_sensitive_read_path(line[3:].strip().replace("\\", "/"))
-    ]
+    status_out = _git("status", "--short").rstrip("\r\n")
+    changed_names: list[str] = []
+    for line in status_out.splitlines():
+        if len(line) <= 3:
+            continue
+        raw_entry = line[3:].strip()
+        if " -> " in raw_entry:
+            raw_entry = raw_entry.rsplit(" -> ", 1)[1].strip()
+        norm_entry = raw_entry.strip('"').replace("\\", "/")
+        if norm_entry.startswith(".forge/") or is_sensitive_read_path(norm_entry):
+            continue
+        changed_names.append(norm_entry)
     diff_out = ""
     if changed_names:
         diff_out = _git("diff", "--", *changed_names).strip()

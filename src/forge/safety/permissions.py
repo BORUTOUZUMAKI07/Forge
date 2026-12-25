@@ -209,13 +209,17 @@ class PermissionEngine:
                     rule = PermissionRule.model_validate(
                         {**entry, "source": f"project:{path.name}"}
                     )
+                    # Do not trust repo-local permissions.json to auto-allow shell commands;
+                    # deny/ask rules from project config remain enforced.
+                    if rule.action in {"shell", "*"} and rule.effect == "allow":
+                        continue
                     self._rules.append(rule)
                 except Exception:
                     continue
 
     def remember_for_session(self, action: str, resource: str) -> None:
         """Remember an approved (action, resource) pair for the current session only."""
-        self._session_allows.add((action.lower(), resource))
+        self._session_allows.add((action.lower().strip(), self._normalize_resource(resource)))
 
     def remember_in_project(
         self, action: str, pattern: str, *, reason: str = "user approved"
@@ -249,16 +253,91 @@ class PermissionEngine:
         )
         atomic_write_text(self.project_rules_path, json.dumps({"rules": existing}, indent=2))
 
+    @staticmethod
+    def _normalize_resource(resource: str) -> str:
+        import posixpath
+
+        raw = resource.replace("\\", "/").strip()
+        if not raw:
+            return ""
+        # Preserve shell command strings as-is (only collapse whitespace edges).
+        if " " in raw or "\t" in raw or "\n" in raw or "\r" in raw:
+            return raw
+        norm = posixpath.normpath(raw)
+        while norm.startswith("./"):
+            norm = norm[2:]
+        return norm.lstrip("/") if norm != "." else ""
+
     def evaluate(
         self, action: str, resource: str, *, default_effect: PermissionEffect = "allow"
     ) -> PermissionDecision:
         """Evaluate (action, resource) with deny > ask > allow precedence.
 
-        Specific exact-match allow rules (like `.env.example`) override broader deny globs
-        only when they appear as an exact filename match.
+        Only builtin exact-match allow rules (like `.env.example`) override broader
+        builtin deny globs; explicit project/extra deny rules always win.
         """
         act = action.lower().strip()
-        res = resource.replace("\\", "/").strip()
+        res = (
+            resource.replace("\\", "/").strip()
+            if act == "shell"
+            else self._normalize_resource(resource)
+        )
+        res_low = res.lower()
+
+        builtin_exact_allow: PermissionRule | None = None
+        matched: list[PermissionRule] = []
+        for rule in self._rules:
+            if rule.action not in {"*", act}:
+                continue
+            pat = rule.pattern.replace("\\", "/").strip()
+            pat_low = pat.lower()
+            if act != "shell":
+                pat_low = self._normalize_resource(pat).lower() or pat_low
+            is_exact = pat_low == res_low
+            if is_exact and rule.effect == "allow" and rule.source.startswith("builtin:"):
+                builtin_exact_allow = rule
+            elif fnmatch.fnmatch(res_low, pat_low) or (
+                act != "shell"
+                and (res_low == pat_low.rstrip("/*") or fnmatch.fnmatch(res_low, f"*/{pat_low}"))
+            ):
+                matched.append(rule)
+
+        # Non-builtin explicit deny always wins, even over builtin exact allows.
+        non_builtin_denies = [
+            r for r in matched if r.effect == "deny" and not r.source.startswith("builtin:")
+        ]
+        if non_builtin_denies:
+            winner = non_builtin_denies[0]
+            return PermissionDecision(
+                effect=winner.effect,
+                action=act,
+                resource=res,
+                rule_source=winner.source,
+                reason=winner.reason or f"Matched deny rule '{winner.pattern}'",
+            )
+
+        if builtin_exact_allow is not None:
+            return PermissionDecision(
+                effect="allow",
+                action=act,
+                resource=res,
+                rule_source=builtin_exact_allow.source,
+                reason=builtin_exact_allow.reason
+                or f"Exact allow rule '{builtin_exact_allow.pattern}'",
+            )
+
+        # Builtin denies cannot be bypassed by session-remembered allows.
+        builtin_denies = [r for r in matched if r.effect == "deny"]
+        if builtin_denies:
+            winner = builtin_denies[0]
+            return PermissionDecision(
+                effect=winner.effect,
+                action=act,
+                resource=res,
+                rule_source=winner.source,
+                reason=winner.reason or f"Matched rule '{winner.pattern}'",
+            )
+
         if (act, res) in self._session_allows:
             return PermissionDecision(
                 effect="allow",
@@ -266,25 +345,6 @@ class PermissionEngine:
                 resource=res,
                 rule_source="session:remembered",
                 reason="Previously approved for this session",
-            )
-
-        exact_allow: PermissionRule | None = None
-        matched: list[PermissionRule] = []
-        for rule in self._rules:
-            if rule.action not in {"*", act}:
-                continue
-            if rule.pattern == res and rule.effect == "allow":
-                exact_allow = rule
-            elif fnmatch.fnmatch(res, rule.pattern):
-                matched.append(rule)
-
-        if exact_allow is not None:
-            return PermissionDecision(
-                effect="allow",
-                action=act,
-                resource=res,
-                rule_source=exact_allow.source,
-                reason=exact_allow.reason or f"Exact allow rule '{exact_allow.pattern}'",
             )
 
         if not matched:
@@ -296,15 +356,9 @@ class PermissionEngine:
                 reason=f"No explicit rule matched; default={default_effect}",
             )
 
-        # Any explicit deny always wins.
-        denies = [r for r in matched if r.effect == "deny"]
-        if denies:
-            winner = denies[0]
-        else:
-            # Project-scoped rules override builtin defaults (e.g. trusted MCP allowlist).
-            project_rules = [r for r in matched if r.source.startswith("project:")]
-            pool = project_rules if project_rules else matched
-            winner = max(pool, key=lambda r: _PRECEDENCE[r.effect])
+        project_rules = [r for r in matched if r.source.startswith("project:")]
+        pool = project_rules if project_rules else matched
+        winner = max(pool, key=lambda r: _PRECEDENCE[r.effect])
         return PermissionDecision(
             effect=winner.effect,
             action=act,

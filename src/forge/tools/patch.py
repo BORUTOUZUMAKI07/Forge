@@ -91,10 +91,18 @@ def parse_unified_diff(diff_text: str) -> list[FilePatch]:
                         new_start=new_start,
                         new_count=new_count,
                     )
+                    old_left = old_count
+                    new_left = new_count
                     i += 1
                     while i < n:
                         cline = raw_lines[i]
-                        if cline.startswith(("@@ ", "--- ", "diff --git ")):
+                        # Only break for a new header once the hunk's expected line counts are met
+                        # (deleting a SQL `-- comment` produces `--- comment` inside the hunk!).
+                        if (
+                            old_left <= 0
+                            and new_left <= 0
+                            and cline.startswith(("@@ ", "--- ", "diff --git "))
+                        ):
                             break
                         if cline.startswith("\\ No newline at end of file"):
                             i += 1
@@ -105,6 +113,13 @@ def parse_unified_diff(diff_text: str) -> list[FilePatch]:
                             break
                         if cline.startswith((" ", "+", "-")):
                             hunk.lines.append(cline)
+                            if cline.startswith(" "):
+                                old_left -= 1
+                                new_left -= 1
+                            elif cline.startswith("-"):
+                                old_left -= 1
+                            else:
+                                new_left -= 1
                             i += 1
                         else:
                             # Unexpected non-diff line inside hunk

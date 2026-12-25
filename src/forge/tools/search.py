@@ -60,10 +60,11 @@ def _search_with_rg(
         cmd.extend(["--glob", f"!{ignored}"])
     if glob:
         cmd.extend(["--glob", glob])
-    cmd.extend(["--", pattern, str(search_root)])
+    cmd.extend(["--", pattern, "."])
 
     proc = subprocess.run(
         cmd,
+        cwd=str(search_root),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -76,15 +77,21 @@ def _search_with_rg(
     if proc.returncode not in (0, 1):
         raise RuntimeError(proc.stderr.strip() or f"rg exited with code {proc.returncode}")
 
+    rg_line_re = re.compile(
+        r"^(?P<path>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<text>.*)$"
+    )
     for line in proc.stdout.splitlines():
-        parts = line.split(":", 3)
-        if len(parts) < 4:
+        m = rg_line_re.match(line)
+        if not m:
             continue
-        file_str, line_no_str, col_str, snippet = parts
+        file_str = m.group("path")
+        line_no = int(m.group("line"))
+        col_no = int(m.group("col"))
+        snippet = m.group("text")
         try:
-            rel = Path(file_str).resolve().relative_to(repo_root).as_posix()
-            line_no = int(line_no_str)
-            col_no = int(col_str)
+            candidate = Path(file_str)
+            full_path = candidate if candidate.is_absolute() else (search_root / candidate)
+            rel = full_path.resolve().relative_to(repo_root).as_posix()
         except (ValueError, OSError):
             continue
         if is_sensitive_read_path(rel):

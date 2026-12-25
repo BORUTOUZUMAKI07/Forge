@@ -113,7 +113,9 @@ class ForgeConfig(BaseModel):
         "auto_approve_safe_commands",
         "response_cache_enabled",
         "rollback_on_fail",
+        "rollback_clean_untracked",
         "use_native_tools",
+        "enable_prompt_caching",
         mode="before",
     )
     @classmethod
@@ -274,6 +276,20 @@ def _load_dotenv_file(env_file: Path | None) -> dict[str, str]:
     return {k: v for k, v in raw.items() if k is not None and v is not None}
 
 
+_PROJECT_CONFIG_DENY_FIELDS: frozenset[str] = frozenset(
+    {
+        "forge_mode",
+        "allow_network_commands",
+        "auto_approve_safe_commands",
+        "verify_command",
+        "rollback_clean_untracked",
+        "forge_dir",
+        "web_search_enabled",
+        "web_fetch_enabled",
+    }
+)
+
+
 def _load_toml_config(project_config: Path | None, repo_root: Path | None = None) -> dict[str, Any]:
     """Load optional project config from `forge.toml` or `.forge/config.toml`."""
     candidates: list[Path] = []
@@ -300,12 +316,16 @@ def _load_toml_config(project_config: Path | None, repo_root: Path | None = None
     section = data.get("forge")
     raw_map: dict[str, Any] = dict(section) if isinstance(section, dict) else dict(data)
 
-    # Never load secrets from committed forge.toml!
+    # Never load secrets or privilege-escalating execution settings from committed forge.toml!
     out: dict[str, Any] = {}
     valid_fields = set(ForgeConfig.model_fields.keys())
     for key, val in raw_map.items():
         norm = str(key).strip().lower()
-        if norm in _SECRET_FIELDS or norm not in valid_fields:
+        if (
+            norm in _SECRET_FIELDS
+            or norm in _PROJECT_CONFIG_DENY_FIELDS
+            or norm not in valid_fields
+        ):
             continue
         out[norm] = val
     return out
@@ -343,7 +363,7 @@ def load_config(
             if field_name in _SECRET_FIELDS:
                 stripped = raw_val.strip()
                 merged[field_name] = SecretStr(stripped) if stripped else None
-            elif raw_val != "":
+            elif raw_val != "" or field_name == "verify_command":
                 merged[field_name] = raw_val
 
     # 3. CLI overrides (highest precedence; ignore None values)
@@ -373,8 +393,17 @@ def load_config(
 
 
 def resolve_forge_dir(repo_root: Path, config: ForgeConfig) -> Path:
-    """Resolve the .forge storage directory relative to repo_root (unless absolute)."""
+    """Resolve the .forge storage directory, jailing relative paths inside repo_root."""
     forge_path = Path(config.forge_dir)
     if forge_path.is_absolute():
         return forge_path
-    return (repo_root / forge_path).resolve()
+    root = repo_root.resolve()
+    resolved = (root / forge_path).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ConfigError(
+            f"FORGE_DIR escapes repository root: {config.forge_dir!r}",
+            hint="Use a relative directory inside the repo (e.g., '.forge') or an explicit absolute path via CLI/env.",
+        ) from exc
+    return resolved

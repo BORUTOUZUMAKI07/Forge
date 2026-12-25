@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -44,9 +46,10 @@ class TraceWriter:
         self.max_bytes = max_bytes
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         self.path = self.trace_dir / f"{session_id}.jsonl"
+        self._lock = threading.Lock()
 
     def write(self, event: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Write one redacted JSONL trace event with fsync and size-cap rotation."""
+        """Write one redacted JSONL trace event with thread-safe size-cap rotation."""
         record: dict[str, Any] = {
             "ts": utc_now_iso(),
             "session_id": self.session_id,
@@ -54,12 +57,13 @@ class TraceWriter:
             "data": redact_obj(data or {}),
         }
         line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
-        if self.path.is_file() and self.path.stat().st_size > self.max_bytes:
-            rotated = self.path.with_suffix(".jsonl.1")
-            os.replace(self.path, rotated)
-        with self.path.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(line)
-            fh.flush()
+        with self._lock:
+            if self.path.is_file() and self.path.stat().st_size > self.max_bytes:
+                rotated = self.path.with_suffix(".jsonl.1")
+                os.replace(self.path, rotated)
+            with self.path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(line)
+                fh.flush()
         return record
 
     @classmethod
@@ -67,7 +71,11 @@ class TraceWriter:
         """Read trace events from disk, optionally returning only the last `tail` records."""
         if not trace_path.is_file():
             return []
-        events: list[dict[str, Any]] = []
+        if tail is not None and tail == 0:
+            return []
+        buf: deque[dict[str, Any]] | list[dict[str, Any]] = (
+            deque(maxlen=tail) if (tail is not None and tail > 0) else []
+        )
         with trace_path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 stripped = line.strip()
@@ -78,7 +86,5 @@ class TraceWriter:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(parsed, dict):
-                    events.append(parsed)
-        if tail is not None and tail >= 0:
-            return events[-tail:] if tail > 0 else []
-        return events
+                    buf.append(parsed)
+        return list(buf)

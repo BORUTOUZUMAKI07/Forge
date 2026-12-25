@@ -89,9 +89,16 @@ class FileLock:
                     str(self.lock_path),
                     os.O_CREAT | os.O_EXCL | os.O_WRONLY,
                 )
-                payload = f"pid={os.getpid()} ts={time.time():.3f}\n".encode("ascii")
-                os.write(fd, payload)
-                os.fsync(fd)
+                try:
+                    payload = f"pid={os.getpid()} ts={time.time():.3f}\n".encode("ascii")
+                    os.write(fd, payload)
+                    os.fsync(fd)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    with contextlib.suppress(OSError):
+                        self.lock_path.unlink(missing_ok=True)
+                    raise
                 self._fd = fd
                 return
             except FileExistsError:

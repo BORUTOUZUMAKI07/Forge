@@ -59,7 +59,9 @@ class ReadFileTool(Tool):
         start_line = max(1, int(args.get("start_line") or 1))
         end_line_raw = args.get("end_line")
         end_line = int(end_line_raw) if end_line_raw is not None else None
-        max_chars = min(int(args.get("max_chars") or ctx.max_output_chars), ctx.max_output_chars)
+        max_chars = max(
+            1, min(int(args.get("max_chars") or ctx.max_output_chars), ctx.max_output_chars)
+        )
 
         resolved = ctx.jail.resolve(raw_path, must_exist=True)
         rel = ctx.jail.relative(resolved)
@@ -146,7 +148,11 @@ class ListFilesTool(Tool):
 def _matches_glob(rel_path: str, pattern: str) -> bool:
     if pattern in {"**/*", "**", "*"} or fnmatch.fnmatch(rel_path, pattern):
         return True
-    return bool(pattern.startswith("**/") and fnmatch.fnmatch(rel_path, pattern[3:]))
+    if pattern.startswith("**/") and fnmatch.fnmatch(rel_path, pattern[3:]):
+        return True
+    if "/**/" in pattern:
+        return fnmatch.fnmatch(rel_path, pattern.replace("/**/", "/"))
+    return False
 
 
 class WriteFileTool(Tool):

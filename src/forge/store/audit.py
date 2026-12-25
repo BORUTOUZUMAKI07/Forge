@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from forge.safety.redact import redact_text
 from forge.store.db import ForgeStore
 from forge.store.traces import TraceWriter
 
@@ -113,7 +114,7 @@ class AuditLog:
                 "exit_code": exit_code,
                 "duration_ms": duration_ms,
                 "truncated": truncated,
-                "output_tail": output_tail[-1000:],
+                "output_tail": redact_text(output_tail)[-1000:],
             },
         )
 

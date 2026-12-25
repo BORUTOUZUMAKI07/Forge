@@ -75,10 +75,30 @@ class WindowsJobObject:
         if not is_windows_job_supported():
             return
         try:
-            windll: Any = getattr(ctypes, "windll", None)
-            if windll is None:
+            win_dll_cls: Any = getattr(ctypes, "WinDLL", None)
+            if win_dll_cls is None:
                 return
-            k32: Any = windll.kernel32
+            import ctypes.wintypes as wt
+
+            k32: Any = win_dll_cls("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+            k32.CreateJobObjectW.restype = wt.HANDLE
+            k32.SetInformationJobObject.argtypes = [
+                wt.HANDLE,
+                ctypes.c_int,
+                wt.LPVOID,
+                wt.DWORD,
+            ]
+            k32.SetInformationJobObject.restype = wt.BOOL
+            k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+            k32.OpenProcess.restype = wt.HANDLE
+            k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+            k32.AssignProcessToJobObject.restype = wt.BOOL
+            k32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
+            k32.TerminateJobObject.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.CloseHandle.restype = wt.BOOL
+
             handle = k32.CreateJobObjectW(None, None)
             if not handle:
                 return
@@ -103,6 +123,10 @@ class WindowsJobObject:
         except Exception:
             self._handle = None
             self._active = False
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
 
     @property
     def active(self) -> bool:

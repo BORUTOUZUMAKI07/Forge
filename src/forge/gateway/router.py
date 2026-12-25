@@ -131,6 +131,9 @@ class ModelGateway:
         if raw:
             for sep in (":", "/"):
                 if sep in raw:
+                    # OpenRouter model IDs legitimately use `<vendor>/<model>` (e.g. `openai/gpt-4o-mini`).
+                    if sep == "/" and provider.name == "openrouter":
+                        continue
                     prefix, rest = raw.split(sep, 1)
                     if prefix.lower() in self.providers and rest.strip():
                         if prefix.lower() == provider.name:
@@ -439,6 +442,8 @@ class ModelGateway:
                 if cached is not None:
                     if self.budget_guard is not None:
                         self.budget_guard.record_model_response(cached)
+                    if stream and on_delta is not None and cached.text:
+                        on_delta(cached.text)
                     return cached
 
             for attempt in range(self.max_retries + 1):

@@ -53,6 +53,7 @@ def build_os_sandbox_command(
             "--dev",
             "/dev",
             "--die-with-parent",
+            "--new-session",
             "--unshare-pid",
             "--unshare-uts",
             "--unshare-ipc",
@@ -65,10 +66,10 @@ def build_os_sandbox_command(
     if chosen == "sandbox-exec":
         net_rule = "(allow network*)" if allow_network else "(deny network*)"
         profile = (
-            f"(version 1) (deny default) (allow process*) (allow file-read*) "
-            f'(allow file-write* (subpath "{root}") (subpath "/tmp")) {net_rule}'
+            "(version 1) (deny default) (allow process*) (allow file-read*) "
+            f'(allow file-write* (subpath (param "ROOT")) (subpath "/tmp")) {net_rule}'
         )
-        return ["sandbox-exec", "-p", profile, "sh", "-c", command]
+        return ["sandbox-exec", "-D", f"ROOT={root}", "-p", profile, "sh", "-c", command]
 
     return None
 
@@ -100,9 +101,16 @@ class OSSandbox:
         target_dir = (
             self.repo_root if workdir_rel in {"", "."} else (self.repo_root / workdir_rel).resolve()
         )
+        try:
+            target_dir.relative_to(self.repo_root)
+        except ValueError as exc:
+            raise ForgeError(
+                f"OS sandbox workdir escapes repo root: {workdir_rel!r}",
+                hint="Provide a relative path inside the repository.",
+            ) from exc
         argv = build_os_sandbox_command(
             shell_cmd,
-            repo_root=target_dir,
+            repo_root=self.repo_root,
             allow_network=self.network_enabled,
             backend=self.backend,
         )
@@ -111,6 +119,9 @@ class OSSandbox:
                 f"Native OS sandbox is unavailable on platform '{sys.platform}'.",
                 hint="Use `--sandbox docker`, `--sandbox worktree`, or `--sandbox host`.",
             )
+        if self.backend == "bwrap" and target_dir != self.repo_root:
+            idx = argv.index("--chdir")
+            argv[idx + 1] = str(target_dir)
         return argv
 
     def run(

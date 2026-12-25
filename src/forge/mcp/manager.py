@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from forge.errors import ConfigError
 from forge.mcp.adapter import MCPClientProtocol, capability_enabled, mount_mcp_capabilities
 from forge.mcp.client import MCPStdioClient
 from forge.mcp.config import MCPServerConfig, load_mcp_config, mcp_config_entry
@@ -160,9 +161,17 @@ class MCPManager:
                 bearer_token=token,
                 timeout_seconds=cfg.timeout_seconds,
             )
+        resolved_cwd = (self.repo_root / cfg.cwd).resolve()
+        try:
+            resolved_cwd.relative_to(self.repo_root)
+        except ValueError as exc:
+            raise ConfigError(
+                f"MCP server '{cfg.name}' cwd escapes repo root: {cfg.cwd!r}",
+                hint="Use a relative directory inside the repository.",
+            ) from exc
         return MCPStdioClient(
             cfg.command,
-            cwd=str((self.repo_root / cfg.cwd).resolve()),
+            cwd=str(resolved_cwd),
             timeout_seconds=cfg.timeout_seconds,
             env_allowlist=cfg.env_allowlist or None,
         )

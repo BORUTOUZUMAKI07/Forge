@@ -94,7 +94,7 @@ class OpenAIProvider(ModelProvider):
 
         try:
             data = resp.json()
-            text = str(data["choices"][0]["message"]["content"])
+            text = str(data["choices"][0]["message"].get("content") or "")
         except Exception as exc:
             raise ProviderError(
                 f"openai returned malformed response JSON: {exc}",

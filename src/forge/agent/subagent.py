@@ -114,7 +114,7 @@ def run_subagent(
         parent_config.max_tokens_per_run, max(100, spec.max_tokens)
     )
     effective_mode = spec.mode
-    if spec.role.strip().lower() in {"explore", "review"}:
+    if spec.role.strip().lower() not in {"test", "edit"}:
         effective_mode = RunMode.ASK
     cfg_data["forge_mode"] = effective_mode
     # Isolate child state/lock dir so parallel or nested subagents never cancel or lock the parent.

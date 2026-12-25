@@ -426,11 +426,18 @@ class AgentRunner:
             elif saved_state == AgentState.DONE:
                 verdict_rec = self.store.get_verdict(session_id)
                 if verdict_rec:
+                    ver_obj: VerificationResult | None = None
+                    if verdict_rec.verification_json:
+                        with contextlib.suppress(Exception):
+                            parsed_ver = json.loads(verdict_rec.verification_json)
+                            if isinstance(parsed_ver, dict):
+                                ver_obj = VerificationResult.model_validate(parsed_ver)
                     return build_final_verdict(
                         session_id=session_id,
                         status=VerdictStatus(verdict_rec.status),
                         reason=verdict_rec.reason,
                         diff_summary=verdict_rec.diff_summary,
+                        verification=ver_obj,
                         budget=guard.snapshot(),
                     )
                 resume_state = AgentState.VERIFY
@@ -929,10 +936,32 @@ class AgentRunner:
                                     fast=False,
                                     max_tokens=self.config.max_completion_tokens,
                                 )
-                            except ForgeError:
+                            except (
+                                BudgetExceededError,
+                                ConfigError,
+                                PolicyError,
+                                ProviderError,
+                                KeyboardInterrupt,
+                                _CancelledRun,
+                            ):
+                                raise
+                            except ForgeError as exc:
+                                if type(exc).__name__ == "CancelledError":
+                                    raise
                                 use_native = False
+                                plain_messages = [
+                                    Message(role="system", content=SYSTEM_PROMPT),
+                                    Message(
+                                        role="user",
+                                        content=(
+                                            f"{EDIT_INSTRUCTIONS}\n\n"
+                                            f"{compacted}\n\n"
+                                            f"REPOSITORY CONTEXT:\n{context_bundle.rendered_text[:40000]}"
+                                        ),
+                                    ),
+                                ]
                                 resp = gateway.complete_stream(
-                                    messages,
+                                    plain_messages,
                                     on_delta=self.callbacks.on_token,
                                     fast=False,
                                     max_tokens=self.config.max_completion_tokens,
@@ -940,6 +969,7 @@ class AgentRunner:
                                 native_calls = []
                             record_model(current_step_id, resp)
                             if native_calls:
+                                native_calls = native_calls[:8]
                                 native_calls_used = True
                                 native_messages.append(
                                     make_assistant_tool_calls_message(resp.text, native_calls)
@@ -1004,7 +1034,9 @@ class AgentRunner:
                             moved_to_verify = True
                             break
                         if outcome.proceed_to_verify or (
-                            native_calls_used and len(touched_files) > touched_before
+                            native_calls_used
+                            and not outcome.error
+                            and len(touched_files) > touched_before
                         ):
                             transition(
                                 AgentState.VERIFY, edit_action.summary or "edit step complete"
@@ -1198,11 +1230,18 @@ class AgentRunner:
             if not sm.is_terminal:
                 transition(AgentState.FAILED, final_reason)
         except ForgeError as exc:
-            final_status = VerdictStatus.FAILED
-            final_reason = redact_text(exc.message)
-            audit.error(final_reason)
-            if not sm.is_terminal:
-                transition(AgentState.FAILED, final_reason)
+            if type(exc).__name__ == "CancelledError":
+                final_status = VerdictStatus.CANCELLED
+                final_reason = "Run cancelled by user interrupt; checkpoint saved for resume."
+                audit.error(final_reason)
+                if not sm.is_terminal:
+                    transition(AgentState.CANCELLED, final_reason)
+            else:
+                final_status = VerdictStatus.FAILED
+                final_reason = redact_text(exc.message)
+                audit.error(final_reason)
+                if not sm.is_terminal:
+                    transition(AgentState.FAILED, final_reason)
         except Exception as exc:
             final_status = VerdictStatus.FAILED
             final_reason = redact_text(f"Unexpected {type(exc).__name__}: {exc}")

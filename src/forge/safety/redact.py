@@ -16,9 +16,9 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.DOTALL,
     ),
     # Authorization headers / Bearer tokens
-    re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)([A-Za-z0-9._\-+/=]{8,})"),
-    re.compile(r"(?i)(authorization\s*[:=]\s*basic\s+)([A-Za-z0-9._\-+/=]{8,})"),
-    re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._\-]{16,})"),
+    re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?bearer\s+)([A-Za-z0-9._\-+/=]{8,})"),
+    re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?basic\s+)([A-Za-z0-9._\-+/=]{8,})"),
+    re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._\-+/=]{16,})"),
     # Provider-specific token prefixes
     re.compile(r"\b(sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_\-]{16,})\b"),
     re.compile(r"\b(gsk_[A-Za-z0-9_\-]{16,})\b"),
@@ -28,29 +28,36 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(tvly-[A-Za-z0-9_\-]{16,})\b"),
     re.compile(r"\b(fc-[A-Za-z0-9_\-]{16,})\b"),
     re.compile(r"\b(e2b_[A-Za-z0-9_\-]{16,})\b"),
-    re.compile(r"\b(AKIA[0-9A-Z]{16})\b"),
+    re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b"),
     # Generic key=value / key: value / JSON "key": "value" assignments for sensitive names
     re.compile(
-        r"(?i)([\"']?\b[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|COOKIE|SESSION_ID)"
+        r"(?i)([\"']?\b[A-Z0-9_\-]*(?:API[-_]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|SET-COOKIE|COOKIE|SESSION_ID)"
         r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;\}]{6,})([\"']?)"
     ),
     # URL query parameters carrying keys/tokens
-    re.compile(r"(?i)([?&](?:api_?key|key|token|access_token|secret|signature)=)([^&\s\"']{6,})"),
-    # Connection string passwords (scheme://user:password@host)
-    re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s@]+:)([^@/\s]+)(@)"),
+    re.compile(
+        r"(?i)([?&](?:api_?key|key|token|access_token|refresh_token|id_token|private_token|client_secret|x-amz-signature|secret|signature|password)=)([^&\s\"']{6,})"
+    ),
+    # Connection string passwords (scheme://user:password@host and scheme://:password@host)
+    re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s@]*:)([^@/\s]+)(@)"),
 )
 
 _SENSITIVE_KEY_SUBSTRINGS = (
     "api_key",
+    "api-key",
     "apikey",
     "secret",
     "token",
     "password",
     "passwd",
     "private_key",
+    "private-key",
     "access_key",
+    "access-key",
     "authorization",
     "credential",
+    "cookie",
+    "session_id",
 )
 
 
@@ -104,11 +111,17 @@ class Redactor:
 
     def redact_obj(self, value: Any, *, key_name: str | None = None) -> Any:
         """Recursively redact secrets from JSON-like nested objects."""
-        if key_name and is_sensitive_key(key_name) and isinstance(value, str) and value:
-            # Avoid hiding pure token count fields or model names if someone ever misnames them.
+        if (
+            key_name
+            and is_sensitive_key(key_name)
+            and value not in (None, "", b"")
+            and isinstance(value, str | bytes | bytearray)
+        ):
             return REDACTED
         if isinstance(value, str):
             return self.redact_text(value)
+        if isinstance(value, bytes | bytearray):
+            return self.redact_text(bytes(value).decode("utf-8", errors="replace"))
         if isinstance(value, Mapping):
             return {
                 str(k): (
@@ -118,11 +131,11 @@ class Redactor:
                 )
                 for k, v in value.items()
             }
-        if isinstance(value, list):
-            return [self.redact_obj(item) for item in value]
-        if isinstance(value, tuple):
-            return [self.redact_obj(item) for item in value]
-        return value
+        if isinstance(value, list | tuple):
+            return [self.redact_obj(item, key_name=key_name) for item in value]
+        if isinstance(value, int | float | bool) or value is None:
+            return value
+        return self.redact_text(str(value))
 
 
 _DEFAULT_REDACTOR = Redactor()
@@ -148,11 +161,15 @@ def redact_for_path(path: str, content: str) -> str:
     from forge.safety.path_policy import is_sensitive_read_path
 
     if is_sensitive_read_path(path):
+        low_name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        is_dotenv = low_name == ".env" or low_name.startswith(".env.")
+        if not is_dotenv:
+            return redact_text(content)
         masked_lines: list[str] = []
         for line in content.splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith("#") or "=" not in line:
-                masked_lines.append(line)
+                masked_lines.append(redact_text(line))
             else:
                 k, _ = line.split("=", 1)
                 masked_lines.append(f"{k}={REDACTED}")

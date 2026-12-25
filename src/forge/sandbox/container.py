@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import subprocess
 import time
@@ -48,36 +49,51 @@ class DockerSandbox:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def build_command(self, shell_cmd: str, *, workdir_rel: str = ".") -> list[str]:
+    def build_command(
+        self, shell_cmd: str, *, workdir_rel: str = ".", container_name: str | None = None
+    ) -> list[str]:
         """Build the hardened `docker run` argument vector for shell_cmd."""
         mount = f"{self.repo_root}:/workspace:rw"
-        container_cwd = (
-            "/workspace"
-            if workdir_rel in {"", "."}
-            else f"/workspace/{workdir_rel.replace('\\', '/').strip('/')}"
-        )
+        if workdir_rel in {"", "."}:
+            container_cwd = "/workspace"
+        else:
+            target = (self.repo_root / workdir_rel).resolve()
+            try:
+                rel_safe = target.relative_to(self.repo_root).as_posix()
+            except ValueError as exc:
+                raise ForgeError(
+                    f"Docker sandbox workdir escapes repo root: {workdir_rel!r}",
+                    hint="Provide a relative path inside the repository.",
+                ) from exc
+            container_cwd = "/workspace" if rel_safe in {"", "."} else f"/workspace/{rel_safe}"
         cmd = [
             "docker",
             "run",
             "--rm",
-            "--memory",
-            self.memory_limit,
-            "--cpus",
-            self.cpus,
-            "--pids-limit",
-            "256",
-            "--security-opt",
-            "no-new-privileges",
-            "--cap-drop",
-            "ALL",
-            "--read-only",
-            "--tmpfs",
-            "/tmp:rw,noexec,nosuid,size=128m",  # nosec B108
-            "-v",
-            mount,
-            "-w",
-            container_cwd,
         ]
+        if container_name:
+            cmd.extend(["--name", container_name])
+        cmd.extend(
+            [
+                "--memory",
+                self.memory_limit,
+                "--cpus",
+                self.cpus,
+                "--pids-limit",
+                "256",
+                "--security-opt",
+                "no-new-privileges",
+                "--cap-drop",
+                "ALL",
+                "--read-only",
+                "--tmpfs",
+                "/tmp:rw,noexec,nosuid,size=128m",  # nosec B108
+                "-v",
+                mount,
+                "-w",
+                container_cwd,
+            ]
+        )
         if not self.network_enabled:
             cmd.extend(["--network", "none"])
         cmd.extend([self.image, "sh", "-lc", shell_cmd])
@@ -92,12 +108,15 @@ class DockerSandbox:
         max_output_chars: int = 20_000,
     ) -> CommandExecution:
         """Run shell_cmd inside an isolated Docker container."""
+        import uuid
+
         if not self.is_available():
             raise ForgeError(
                 "Docker sandbox requested but Docker daemon is not available.",
                 hint="Start Docker Desktop / daemon, or use --worktree or host execution.",
             )
-        argv = self.build_command(shell_cmd, workdir_rel=workdir_rel)
+        container_name = f"forge-{uuid.uuid4().hex[:12]}"
+        argv = self.build_command(shell_cmd, workdir_rel=workdir_rel, container_name=container_name)
         start = time.perf_counter()
         timed_out = False
         try:
@@ -118,6 +137,13 @@ class DockerSandbox:
             exit_code = -1
             stdout = ""
             stderr = f"Container command timed out after {timeout_seconds}s."
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["docker", "kill", container_name],
+                    capture_output=True,
+                    timeout=5.0,
+                    check=False,
+                )
 
         duration_ms = int((time.perf_counter() - start) * 1000)
         stdout_tail, out_t = tail_text(stdout, max_output_chars)
@@ -125,9 +151,14 @@ class DockerSandbox:
         combined_tail, comb_t = tail_text(
             (stdout + ("\n" + stderr if stderr else "")).strip(), max_output_chars
         )
+        container_cwd = (
+            "/workspace"
+            if workdir_rel in {"", "."}
+            else f"/workspace/{workdir_rel.replace('\\', '/').strip('/')}"
+        )
         return CommandExecution(
             command=redact_text(shell_cmd),
-            cwd=f"docker:{self.image}:/workspace",
+            cwd=f"docker:{self.image}:{container_cwd}",
             exit_code=exit_code,
             stdout_tail=stdout_tail,
             stderr_tail=stderr_tail,

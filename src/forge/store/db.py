@@ -149,17 +149,21 @@ class ForgeStore:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(db_path), timeout=30.0)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA busy_timeout=30000;")
-        self._conn.execute("PRAGMA foreign_keys=ON;")
-        self._conn.execute("PRAGMA synchronous=NORMAL;")
-        self._conn.executescript(SCHEMA_SQL)
-        self._conn.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
-            (str(SCHEMA_VERSION),),
-        )
-        self._conn.commit()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout=30000;")
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.executescript(SCHEMA_SQL)
+            self._conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.close()
+            raise
 
     def mark_orphan_sessions_interrupted(self, *, exclude_session_id: str | None = None) -> int:
         """Mark stale non-terminal sessions left behind by a hard crash as CANCELLED.
@@ -189,27 +193,37 @@ class ForgeStore:
         """Delete oldest terminal sessions beyond keep_latest; returns removed session IDs."""
         if keep_latest < 0:
             return []
-        rows = self._conn.execute(
-            """
-            SELECT id FROM sessions
-            WHERE status IN ('DONE', 'FAILED', 'BUDGET_HIT', 'CANCELLED')
-            ORDER BY updated_at DESC
-            """,
-        ).fetchall()
-        to_remove = [str(r["id"]) for r in rows[keep_latest:]]
-        if not to_remove:
-            return []
-        placeholders = ",".join("?" for _ in to_remove)
         with self._conn:
-            for table in ("steps", "tool_calls", "model_calls", "budgets", "artifacts", "verdicts"):
+            rows = self._conn.execute(
+                """
+                SELECT id FROM sessions
+                WHERE status IN ('DONE', 'FAILED', 'BUDGET_HIT', 'CANCELLED')
+                ORDER BY updated_at DESC, rowid DESC
+                """,
+            ).fetchall()
+            to_remove = [str(r["id"]) for r in rows[keep_latest:]]
+            if not to_remove:
+                return []
+            # Chunk deletes to stay well below SQLite's SQLITE_MAX_VARIABLE_NUMBER.
+            for start in range(0, len(to_remove), 500):
+                chunk = to_remove[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for table in (
+                    "steps",
+                    "tool_calls",
+                    "model_calls",
+                    "budgets",
+                    "artifacts",
+                    "verdicts",
+                ):
+                    self._conn.execute(
+                        f"DELETE FROM {table} WHERE session_id IN ({placeholders})",  # nosec B608
+                        chunk,
+                    )
                 self._conn.execute(
-                    f"DELETE FROM {table} WHERE session_id IN ({placeholders})",  # nosec B608
-                    to_remove,
+                    f"DELETE FROM sessions WHERE id IN ({placeholders})",  # nosec B608
+                    chunk,
                 )
-            self._conn.execute(
-                f"DELETE FROM sessions WHERE id IN ({placeholders})",  # nosec B608
-                to_remove,
-            )
         return to_remove
 
     def close(self) -> None:

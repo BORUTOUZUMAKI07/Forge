@@ -92,6 +92,9 @@ class TUISessionController:
 
     def session_info(self, session_id: str) -> str:
         """Return a redacted session/verdict summary for /status <id>."""
+        from forge.safety.path_policy import validate_session_id
+
+        validate_session_id(session_id)
         db_path = resolve_forge_dir(self.repo_root, self.config) / "state.db"
         if not db_path.is_file():
             return "No state.db found."
@@ -107,6 +110,9 @@ class TUISessionController:
 
     def trace_summary(self, session_id: str, tail: int = 20) -> list[str]:
         """Return redacted trace event lines for /logs <id>."""
+        from forge.safety.path_policy import validate_session_id
+
+        validate_session_id(session_id)
         path = resolve_forge_dir(self.repo_root, self.config) / "traces" / f"{session_id}.jsonl"
         events = TraceWriter.read_events(path, tail=tail)
         return [

@@ -18,7 +18,9 @@ from forge.verify.detectors import DetectedCheck, detect_verification_commands
 _SHELL_BUILTINS = frozenset({"cd", "echo", "exit", "true", "false", "set", "dir", "type"})
 
 _VERIFY_COMMAND_RE = re.compile(
-    r"(?:^|[\s;&|])"
+    r"(?:^|(?:&&|\|\||[;|]))\s*"
+    r"(?:(?:[A-Za-z_]\w*=\S+\s+)*)"
+    r"(?:(?:\S*[/\\])?(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+-m\s+|uv\s+run(?:\s+--[^\s]+)*\s+|poetry\s+run\s+)?"
     r"(?:pytest|mypy|ruff|pyright|flake8|black\s+--check|tox|nox|jest|vitest|eslint|"
     r"tsc\s+--noEmit|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet)|"
     r"npm\s+(?:test|run\s+(?:test|lint|typecheck|check|build))|"
