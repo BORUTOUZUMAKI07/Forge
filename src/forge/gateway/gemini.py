@@ -182,14 +182,16 @@ class GeminiProvider(ModelProvider):
                             args_dict = {}
                     else:
                         args_dict = raw_args if isinstance(raw_args, dict) else {}
-                    parts_out.append(
-                        {
-                            "functionCall": {
-                                "name": str(tc.get("name", "")),
-                                "args": args_dict,
-                            }
+                    fc_part: dict[str, Any] = {
+                        "functionCall": {
+                            "name": str(tc.get("name", "")),
+                            "args": args_dict,
                         }
-                    )
+                    }
+                    sig = tc.get("thought_signature")
+                    if isinstance(sig, str) and sig:
+                        fc_part["thoughtSignature"] = sig
+                    parts_out.append(fc_part)
                 contents.append({"role": "model", "parts": parts_out})
             elif m.role == "tool":
                 fr_part = {

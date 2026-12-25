@@ -57,17 +57,20 @@ def format_tool_result_message(
 
 def make_assistant_tool_calls_message(text: str, tool_calls: Sequence[ToolCall]) -> Message:
     """Create a provider-neutral assistant Message carrying native tool calls and IDs."""
+    items: list[dict[str, Any]] = []
+    for i, tc in enumerate(tool_calls):
+        entry: dict[str, Any] = {
+            "id": tc.id or f"call_{i}",
+            "name": tc.name,
+            "arguments": tc.arguments,
+        }
+        if tc.thought_signature:
+            entry["thought_signature"] = tc.thought_signature
+        items.append(entry)
     return Message(
         role="assistant",
         content=text,
-        tool_calls=[
-            {
-                "id": tc.id or f"call_{i}",
-                "name": tc.name,
-                "arguments": tc.arguments,
-            }
-            for i, tc in enumerate(tool_calls)
-        ],
+        tool_calls=items,
     )
 
 

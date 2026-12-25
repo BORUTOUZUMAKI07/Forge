@@ -305,3 +305,94 @@ def test_cli_review_closes_gateway_and_escapes_rich_markup(
     assert result.exit_code == 0, result.output
     assert "[bold red]literal bracket[/bold red]" in result.output
     fake_gw.close.assert_called_once()
+
+
+def test_to_gemini_tools_normalizes_nullable_list_types() -> None:
+    from forge.gateway.tools import to_gemini_tools
+    from forge.tools.registry import build_default_registry
+
+    specs = build_default_registry(include_web=True).specs(include_web=True)
+    gemini_tools = to_gemini_tools(specs)
+    decls = gemini_tools[0]["functionDeclarations"]
+
+    def _assert_no_list_type(node: Any) -> None:
+        if isinstance(node, dict):
+            assert not isinstance(node.get("type"), list), f"list type found in {node}"
+            assert "default" not in node, f"default found in {node}"
+            assert "additionalProperties" not in node
+            for v in node.values():
+                _assert_no_list_type(v)
+        elif isinstance(node, list):
+            for item in node:
+                _assert_no_list_type(item)
+
+    _assert_no_list_type(decls)
+    git_diff_decl = next(d for d in decls if d["name"] == "git_diff")
+    assert git_diff_decl["parameters"]["properties"]["path"]["type"] == "string"
+    assert git_diff_decl["parameters"]["properties"]["path"]["nullable"] is True
+    read_decl = next(d for d in decls if d["name"] == "read_file")
+    assert read_decl["parameters"]["properties"]["end_line"]["type"] == "integer"
+    assert read_decl["parameters"]["properties"]["end_line"]["nullable"] is True
+
+
+def test_gemini_preserves_thought_signature_roundtrip() -> None:
+    from forge.gateway.gemini import GeminiProvider
+    from forge.gateway.native_tools import (
+        make_assistant_tool_calls_message,
+        make_tool_result_message,
+    )
+    from forge.gateway.tools import parse_gemini_tool_calls
+    from forge.types import Message
+
+    calls = parse_gemini_tool_calls(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "id": "c1",
+                                    "name": "read_file",
+                                    "args": {"path": "a.py"},
+                                },
+                                "thoughtSignature": "sig_abc123",
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+    assert len(calls) == 1
+    assert calls[0].thought_signature == "sig_abc123"
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "DONE"}]}}],
+                "usageMetadata": {
+                    "promptTokenCount": 5,
+                    "candidatesTokenCount": 2,
+                    "totalTokenCount": 7,
+                },
+            },
+        )
+
+    prov = GeminiProvider(api_key="k", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    msgs = [
+        Message(role="user", content="read a.py"),
+        make_assistant_tool_calls_message("", calls),
+        make_tool_result_message(
+            tool_call_id="c1", tool_name="read_file", result_payload={"ok": True}
+        ),
+    ]
+    resp, _ = prov.complete_with_tools(msgs, [])
+    assert resp.text == "DONE"
+    model_parts = seen_payloads[0]["contents"][1]["parts"]
+    assert model_parts[0]["thoughtSignature"] == "sig_abc123"
+    prov.close()

@@ -11,11 +11,12 @@ from forge.errors import ProviderError
 
 
 class ToolCall(BaseModel):
-    """Normalized native tool call returned by OpenAI/Anthropic/Groq/OpenRouter."""
+    """Normalized native tool call returned by OpenAI/Anthropic/Groq/OpenRouter/Gemini."""
 
     id: str = ""
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    thought_signature: str = ""
 
 
 def to_openai_tools(tool_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -115,6 +116,51 @@ def parse_anthropic_tool_calls(response_json: dict[str, Any]) -> list[ToolCall]:
     return calls
 
 
+def _sanitize_gemini_schema(schema: Any) -> dict[str, Any]:
+    """Normalize a JSON Schema object into Gemini protobuf-compatible Schema syntax.
+
+    Gemini's `functionDeclarations[].parameters` rejects list `type` values such as
+    `["string", "null"]` and unsupported JSON Schema keywords like `default` and
+    `additionalProperties`. Convert nullable type unions to a scalar `type` plus
+    `"nullable": true` recursively.
+    """
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    out: dict[str, Any] = {}
+    for key, val in schema.items():
+        if key in {"default", "additionalProperties", "$schema", "title"}:
+            continue
+        if key == "type":
+            if isinstance(val, list):
+                non_null = [t for t in val if isinstance(t, str) and t.lower() != "null"]
+                has_null = any(isinstance(t, str) and t.lower() == "null" for t in val)
+                out["type"] = non_null[0] if non_null else "string"
+                if has_null:
+                    out["nullable"] = True
+            elif isinstance(val, str):
+                out["type"] = val
+            continue
+        if key == "properties" and isinstance(val, dict):
+            out["properties"] = {str(pk): _sanitize_gemini_schema(pv) for pk, pv in val.items()}
+            continue
+        if key == "items" and isinstance(val, dict):
+            out["items"] = _sanitize_gemini_schema(val)
+            continue
+        if key in {"anyOf", "oneOf"} and isinstance(val, list):
+            non_null_branches = [
+                b for b in val if isinstance(b, dict) and str(b.get("type", "")).lower() != "null"
+            ]
+            has_null_branch = len(non_null_branches) < len(val)
+            if len(non_null_branches) == 1:
+                merged = _sanitize_gemini_schema(non_null_branches[0])
+                if has_null_branch:
+                    merged["nullable"] = True
+                out.update(merged)
+                continue
+        out[key] = val
+    return out
+
+
 def to_gemini_tools(tool_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert Forge ToolRegistry specs into Gemini `functionDeclarations` payload."""
     decls: list[dict[str, Any]] = []
@@ -123,7 +169,9 @@ def to_gemini_tools(tool_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             {
                 "name": str(spec["name"]),
                 "description": str(spec.get("description", "")),
-                "parameters": spec.get("parameters") or {"type": "object", "properties": {}},
+                "parameters": _sanitize_gemini_schema(
+                    spec.get("parameters") or {"type": "object", "properties": {}}
+                ),
             }
         )
     return [{"functionDeclarations": decls}] if decls else []
@@ -146,11 +194,13 @@ def parse_gemini_tool_calls(response_json: dict[str, Any]) -> list[ToolCall]:
         if not name:
             continue
         args = fc.get("args")
+        sig = str(part.get("thoughtSignature") or "")
         calls.append(
             ToolCall(
                 id=str(fc.get("id") or f"gemini_call_{idx}"),
                 name=name,
                 arguments=args if isinstance(args, dict) else {},
+                thought_signature=sig,
             )
         )
     return calls
