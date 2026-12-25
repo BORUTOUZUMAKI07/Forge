@@ -68,6 +68,7 @@ class TUISessionController:
     cancel_event: threading.Event | None = field(default=None, repr=False)
     on_approval: Callable[[ApprovalRequest], None] | None = field(default=None, repr=False)
     _approval_queues: dict[int, queue.Queue[str]] = field(default_factory=dict, repr=False)
+    _approval_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def __post_init__(self) -> None:
         self.mode = self.config.forge_mode
@@ -131,13 +132,15 @@ class TUISessionController:
             del self.tool_events[:-100]
 
     def enqueue_approval(self, req: ApprovalRequest) -> None:
-        self.pending_approvals.append(req)
+        with self._approval_lock:
+            self.pending_approvals.append(req)
 
     def request_approval(self, req: ApprovalRequest, *, timeout: float = 600.0) -> str:
         """Block until the user resolves this approval via /approve (deny on timeout)."""
         wait_q: queue.Queue[str] = queue.Queue(maxsize=1)
-        self._approval_queues[id(req)] = wait_q
-        self.enqueue_approval(req)
+        with self._approval_lock:
+            self._approval_queues[id(req)] = wait_q
+            self.pending_approvals.append(req)
         if self.on_approval is not None:
             self.on_approval(req)
         try:
@@ -145,20 +148,22 @@ class TUISessionController:
         except queue.Empty:
             return "deny"
         finally:
-            self._approval_queues.pop(id(req), None)
-            if req in self.pending_approvals:
-                self.pending_approvals.remove(req)
+            with self._approval_lock:
+                self._approval_queues.pop(id(req), None)
+                if req in self.pending_approvals:
+                    self.pending_approvals.remove(req)
 
     def resolve_approval(self, decision: str) -> str:
         """Resolve the oldest pending approval: allow_once | allow_session | allow_project | deny."""
-        if not self.pending_approvals:
-            return "No pending approval."
-        req = self.pending_approvals.pop(0)
+        with self._approval_lock:
+            if not self.pending_approvals:
+                return "No pending approval."
+            req = self.pending_approvals.pop(0)
+            wait_q = self._approval_queues.get(id(req))
         choice = decision.strip().lower()
         if choice not in _APPROVAL_CHOICES:
             choice = "deny"
         canonical = _APPROVAL_CHOICES[choice]
-        wait_q = self._approval_queues.get(id(req))
         if wait_q is not None:
             with contextlib.suppress(queue.Full):
                 wait_q.put_nowait(canonical)
@@ -190,7 +195,11 @@ class TUISessionController:
         if self.cancel_event is None:
             return "No active run to cancel."
         self.cancel_event.set()
-        while self.pending_approvals:
+        while True:
+            with self._approval_lock:
+                has_pending = bool(self.pending_approvals)
+            if not has_pending:
+                break
             self.resolve_approval("deny")
         return "Cancellation requested; waiting for checkpoint save."
 
@@ -389,6 +398,9 @@ def build_textual_app(
                 "[dim]Type a task or /help. /approve resolves inline prompts.[/dim]"
             )
 
+        def on_unmount(self) -> None:
+            ctrl.request_cancel()
+
         def action_refresh_sessions(self) -> None:
             log = self.query_one("#sessions", RichLog)
             log.clear()
@@ -448,11 +460,15 @@ def build_textual_app(
                 return
             app_ref = self
 
+            def _call_ui(fn: Callable[..., Any], *args: Any) -> None:
+                with contextlib.suppress(Exception):
+                    app_ref.call_from_thread(fn, *args)
+
             def _write(line: str) -> None:
-                app_ref.call_from_thread(app_ref._write_transcript, line)
+                _call_ui(app_ref._write_transcript, line)
 
             def _status(state: str) -> None:
-                app_ref.call_from_thread(app_ref._update_status, state)
+                _call_ui(app_ref._update_status, state)
 
             active_repo = repo_root
 
@@ -462,7 +478,7 @@ def build_textual_app(
                 except Exception:
                     diff = ""
                 ctrl.diff_text = diff
-                app_ref.call_from_thread(app_ref._write_diff, diff)
+                _call_ui(app_ref._write_diff, diff)
 
             def _approval_prompt(req: ApprovalRequest) -> None:
                 _write(
@@ -500,7 +516,8 @@ def build_textual_app(
                 ctrl.push_tool(name, ok, ms, detail)
                 badge = "[green]PASS[/]" if ok else "[red]FAIL[/]"
                 _write(f"{badge} {escape(name)} ({ms}ms) {escape(redact_text(detail[:100]))}")
-                _refresh_diff()
+                if name in {"apply_patch", "write_file", "git_restore"}:
+                    _refresh_diff()
 
             def _on_token(delta: str) -> None:
                 ctrl.push_token(delta)
@@ -589,7 +606,7 @@ def build_textual_app(
                             "verification logic. Check `forge doctor` and provider quotas.[/yellow]"
                         )
                     _refresh_diff()
-                    app_ref.call_from_thread(app_ref.action_refresh_sessions)
+                    _call_ui(app_ref.action_refresh_sessions)
                 except ForgeError as exc:
                     _write(f"[bold red]Run error:[/] {escape(redact_text(str(exc)))}")
                 except Exception as exc:

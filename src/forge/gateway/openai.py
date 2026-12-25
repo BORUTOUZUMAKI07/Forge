@@ -78,7 +78,7 @@ class OpenAIProvider(ModelProvider):
                 json=payload,
                 timeout=timeout_seconds,
             )
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        except (httpx.TransportError, httpx.DecodingError) as exc:
             raise ProviderError(
                 f"openai request failed: {redact_text(str(exc))}",
                 provider=self.name,

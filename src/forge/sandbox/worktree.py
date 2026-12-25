@@ -10,14 +10,42 @@ from pathlib import Path
 from types import TracebackType
 
 from forge.errors import ForgeError
+from forge.safety.path_policy import is_protected_write_path
+
+
+def _extract_diff_paths(raw_diff: bytes) -> list[str]:
+    """Extract target file paths from unified git diff headers."""
+    paths: list[str] = []
+    text = raw_diff.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip().strip('"')
+            if target == "/dev/null":
+                continue
+            if target.startswith("b/"):
+                target = target[2:]
+            paths.append(target)
+        elif line.startswith("--- "):
+            target = line[4:].strip().strip('"')
+            if target == "/dev/null":
+                continue
+            if target.startswith("a/"):
+                target = target[2:]
+            paths.append(target)
+    return list(dict.fromkeys(paths))
 
 
 class WorktreeSandbox:
     """Creates an isolated detached git worktree so the main working tree stays untouched."""
 
     def __init__(self, repo_root: Path, *, ref: str = "HEAD") -> None:
+        cleaned_ref = ref.strip()
+        if not cleaned_ref or cleaned_ref.startswith("-"):
+            raise ForgeError(
+                f"Invalid git worktree ref {ref!r}: ref must be non-empty and cannot start with '-'."
+            )
         self.repo_root = repo_root.resolve()
-        self.ref = ref
+        self.ref = cleaned_ref
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self.worktree_path: Path | None = None
 
@@ -81,29 +109,38 @@ class WorktreeSandbox:
         """Return unified diff of all changes made inside the worktree."""
         if self.worktree_path is None:
             return ""
-        proc = self._run_git(["diff"], cwd=self.worktree_path)
+        proc = self._run_git(["diff", "HEAD"], cwd=self.worktree_path)
         return proc.stdout if proc.returncode == 0 else ""
 
     def diff_bytes(self) -> bytes:
         """Return raw unified diff bytes preserving exact line endings for `git apply`."""
         if self.worktree_path is None:
             return b""
-        proc = self._run_git_bytes(["diff", "--binary"], cwd=self.worktree_path)
+        proc = self._run_git_bytes(["diff", "HEAD", "--binary"], cwd=self.worktree_path)
         return proc.stdout if proc.returncode == 0 else b""
 
     def apply_to_main(self) -> bool:
         """Safely verify and apply the worktree diff back onto repo_root.
 
         Returns True if changes were applied, False if the diff was empty.
-        Raises ForgeError if `git apply --check` fails (main repo stays untouched).
+        Raises ForgeError if any target path is protected or `git apply --check` fails.
         """
         raw_diff = self.diff_bytes()
         if not raw_diff.strip():
             return False
-        with tempfile.NamedTemporaryFile(mode="wb", suffix=".patch", delete=False) as patch_file:
-            patch_path = Path(patch_file.name)
-            patch_file.write(raw_diff)
+        for rel_path in _extract_diff_paths(raw_diff):
+            blocked, reason = is_protected_write_path(rel_path)
+            if blocked:
+                raise ForgeError(
+                    f"Refusing to apply worktree diff to protected path: {rel_path} ({reason})"
+                )
+        patch_path: Path | None = None
         try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", suffix=".patch", delete=False
+            ) as patch_file:
+                patch_path = Path(patch_file.name)
+                patch_file.write(raw_diff)
             check_proc = self._run_git(["apply", "--check", str(patch_path)], cwd=self.repo_root)
             if check_proc.returncode != 0:
                 raise ForgeError(
@@ -116,8 +153,9 @@ class WorktreeSandbox:
                 )
             return True
         finally:
-            with contextlib.suppress(OSError):
-                patch_path.unlink(missing_ok=True)
+            if patch_path is not None:
+                with contextlib.suppress(OSError):
+                    patch_path.unlink(missing_ok=True)
 
     def cleanup(self) -> None:
         """Remove the isolated worktree and clean up temp directory."""

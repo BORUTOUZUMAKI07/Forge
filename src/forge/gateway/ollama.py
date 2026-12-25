@@ -72,7 +72,7 @@ class OllamaProvider(ModelProvider):
                 json=payload,
                 timeout=timeout_seconds,
             )
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        except (httpx.TransportError, httpx.DecodingError) as exc:
             raise ProviderError(
                 f"ollama request failed: {redact_text(str(exc))}",
                 provider=self.name,
@@ -173,7 +173,7 @@ class OllamaProvider(ModelProvider):
         client, should_close = self._get_client(timeout_seconds)
         try:
             resp = client.post(f"{self._base_url}/api/chat", json=payload, timeout=timeout_seconds)
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        except (httpx.TransportError, httpx.DecodingError) as exc:
             raise ProviderError(
                 f"ollama tool request failed: {redact_text(str(exc))}",
                 provider=self.name,

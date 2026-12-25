@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -88,12 +89,11 @@ class GeminiProvider(ModelProvider):
         try:
             resp = client.post(
                 url,
-                params={"key": self._api_key},
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "x-goog-api-key": self._api_key or ""},
                 json=payload,
                 timeout=timeout_seconds,
             )
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        except (httpx.TransportError, httpx.DecodingError) as exc:
             raise ProviderError(
                 f"gemini request failed: {redact_text(str(exc))}",
                 provider=self.name,
@@ -110,7 +110,7 @@ class GeminiProvider(ModelProvider):
         try:
             data = resp.json()
             candidates = data["candidates"]
-            parts = candidates[0]["content"]["parts"]
+            parts = (candidates[0].get("content") or {}).get("parts") or []
             text = "".join(str(p.get("text", "")) for p in parts)
         except Exception as exc:
             raise ProviderError(
@@ -173,29 +173,39 @@ class GeminiProvider(ModelProvider):
                 if m.content:
                     parts_out.append({"text": m.content})
                 for tc in m.tool_calls:
+                    raw_args = tc.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                            args_dict = parsed_args if isinstance(parsed_args, dict) else {}
+                        except json.JSONDecodeError:
+                            args_dict = {}
+                    else:
+                        args_dict = raw_args if isinstance(raw_args, dict) else {}
                     parts_out.append(
                         {
                             "functionCall": {
                                 "name": str(tc.get("name", "")),
-                                "args": tc.get("arguments") or {},
+                                "args": args_dict,
                             }
                         }
                     )
                 contents.append({"role": "model", "parts": parts_out})
             elif m.role == "tool":
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "functionResponse": {
-                                    "name": str(m.name or "tool"),
-                                    "response": {"result": m.content},
-                                }
-                            }
-                        ],
+                fr_part = {
+                    "functionResponse": {
+                        "name": str(m.name or "tool"),
+                        "response": {"result": m.content},
                     }
-                )
+                }
+                if (
+                    contents
+                    and contents[-1]["role"] == "user"
+                    and all("functionResponse" in p for p in contents[-1]["parts"])
+                ):
+                    contents[-1]["parts"].append(fr_part)
+                else:
+                    contents.append({"role": "user", "parts": [fr_part]})
             else:
                 role = "model" if m.role == "assistant" else "user"
                 contents.append({"role": role, "parts": [{"text": m.content}]})
@@ -217,11 +227,11 @@ class GeminiProvider(ModelProvider):
         try:
             resp = client.post(
                 f"{self._base_url}/models/{chosen_model}:generateContent",
-                params={"key": self._api_key},
+                headers={"Content-Type": "application/json", "x-goog-api-key": self._api_key or ""},
                 json=payload,
                 timeout=timeout_seconds,
             )
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        except (httpx.TransportError, httpx.DecodingError) as exc:
             raise ProviderError(
                 f"gemini tool request failed: {redact_text(str(exc))}",
                 provider=self.name,
@@ -237,7 +247,7 @@ class GeminiProvider(ModelProvider):
 
         try:
             data = resp.json()
-            parts = data["candidates"][0]["content"]["parts"]
+            parts = (data["candidates"][0].get("content") or {}).get("parts") or []
             text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
         except Exception as exc:
             raise ProviderError(

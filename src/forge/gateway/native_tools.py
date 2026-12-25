@@ -168,19 +168,28 @@ def serialize_anthropic_messages(
                 "tool_use_id": str(m.tool_call_id or ""),
                 "content": m.content,
             }
-            if (
-                convo
-                and convo[-1].get("role") == "user"
-                and isinstance(convo[-1].get("content"), list)
-            ):
-                convo[-1]["content"].append(tool_block)
+            if convo and convo[-1].get("role") == "user":
+                prev = convo[-1]["content"]
+                if isinstance(prev, list):
+                    prev.append(tool_block)
+                else:
+                    convo[-1]["content"] = [{"type": "text", "text": str(prev)}, tool_block]
             else:
                 convo.append({"role": "user", "content": [tool_block]})
         else:
             role = "assistant" if m.role == "assistant" else "user"
-            convo.append({"role": role, "content": m.content})
+            if convo and convo[-1].get("role") == role:
+                prev = convo[-1]["content"]
+                if isinstance(prev, list):
+                    prev.append({"type": "text", "text": m.content})
+                else:
+                    convo[-1]["content"] = f"{prev}\n\n{m.content}"
+            else:
+                convo.append({"role": role, "content": m.content})
     if not convo:
         convo.append({"role": "user", "content": ""})
+    elif convo[0].get("role") != "user":
+        convo.insert(0, {"role": "user", "content": ""})
     system_str = "\n\n".join(system_parts) if system_parts else None
     return system_str, convo
 
@@ -227,7 +236,7 @@ def complete_openai_with_tools(
             json=payload,
             timeout=timeout_seconds,
         )
-    except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+    except (httpx.TransportError, httpx.DecodingError) as exc:
         raise ProviderError(
             f"{provider_name} tool-calling request failed: {redact_text(str(exc))}",
             provider=provider_name,
@@ -257,6 +266,8 @@ def complete_openai_with_tools(
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
     total_tokens = int(usage.get("total_tokens") or 0)
+    raw_cost = usage.get("cost")
+    cost_usd: float | None = float(raw_cost) if isinstance(raw_cost, int | float) else None
     estimated = False
     if total_tokens == 0:
         prompt_tokens = count_tokens_estimate("\n".join(m.content for m in messages), model)
@@ -273,7 +284,7 @@ def complete_openai_with_tools(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
-        cost_usd=None,
+        cost_usd=cost_usd,
         latency_ms=latency_ms,
         raw_id=str(data["id"]) if data.get("id") else None,
         tokens_estimated=estimated,
@@ -385,7 +396,7 @@ def complete_anthropic_with_tools(
             json=payload,
             timeout=timeout_seconds,
         )
-    except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+    except (httpx.TransportError, httpx.DecodingError) as exc:
         raise ProviderError(
             f"{provider_name} tool-calling request failed: {redact_text(str(exc))}",
             provider=provider_name,
@@ -416,7 +427,11 @@ def complete_anthropic_with_tools(
 
     tool_calls = parse_anthropic_tool_calls(data)
     usage = data.get("usage") or {}
-    prompt_tokens = int(usage.get("input_tokens") or 0)
+    prompt_tokens = (
+        int(usage.get("input_tokens") or 0)
+        + int(usage.get("cache_creation_input_tokens") or 0)
+        + int(usage.get("cache_read_input_tokens") or 0)
+    )
     completion_tokens = int(usage.get("output_tokens") or 0)
     total_tokens = prompt_tokens + completion_tokens
     estimated = False
@@ -511,12 +526,26 @@ def stream_anthropic_with_tools(
                 except json.JSONDecodeError:
                     continue
                 etype = event.get("type")
+                if etype == "error":
+                    err_info = event.get("error") or {}
+                    err_msg = (
+                        err_info.get("message") if isinstance(err_info, dict) else str(err_info)
+                    )
+                    raise ProviderError(
+                        f"{provider_name} mid-stream tool error: {redact_text(str(err_msg))}",
+                        provider=provider_name,
+                        retryable=True,
+                    )
                 if etype == "message_start":
                     msg = event.get("message") or {}
                     if msg.get("id"):
                         raw_id = str(msg["id"])
                     usage = msg.get("usage") or {}
-                    prompt_tokens = int(usage.get("input_tokens") or prompt_tokens)
+                    prompt_tokens = (
+                        int(usage.get("input_tokens") or 0)
+                        + int(usage.get("cache_creation_input_tokens") or 0)
+                        + int(usage.get("cache_read_input_tokens") or 0)
+                    ) or prompt_tokens
                 elif etype == "content_block_start":
                     idx = int(event.get("index") or 0)
                     cb = event.get("content_block") or {}
@@ -544,7 +573,7 @@ def stream_anthropic_with_tools(
                 elif etype == "message_delta":
                     usage = event.get("usage") or {}
                     completion_tokens = int(usage.get("output_tokens") or completion_tokens)
-    except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+    except (httpx.TransportError, httpx.DecodingError) as exc:
         raise ProviderError(
             f"{provider_name} streaming tool-calling request failed: {redact_text(str(exc))}",
             provider=provider_name,
@@ -557,15 +586,28 @@ def stream_anthropic_with_tools(
     tool_calls: list[ToolCall] = []
     for idx in sorted(tool_blocks):
         blk = tool_blocks[idx]
+        if not blk["name"].strip():
+            continue
         raw_json = "".join(blk["input_parts"]).strip()
         args: dict[str, Any] = {}
         if raw_json:
             try:
                 parsed = json.loads(raw_json)
-                if isinstance(parsed, dict):
-                    args = parsed
-            except json.JSONDecodeError:
-                args = {}
+            except json.JSONDecodeError as exc:
+                raise ProviderError(
+                    f"{provider_name} returned malformed tool-call JSON for '{blk['name']}': {exc}",
+                    provider=provider_name,
+                    retryable=False,
+                    error_kind="malformed_tool_call",
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise ProviderError(
+                    f"{provider_name} returned non-object tool-call arguments for '{blk['name']}'",
+                    provider=provider_name,
+                    retryable=False,
+                    error_kind="malformed_tool_call",
+                )
+            args = parsed
         elif isinstance(blk.get("initial"), dict):
             args = dict(blk["initial"])
         tool_calls.append(ToolCall(id=blk["id"], name=blk["name"], arguments=args))

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
@@ -49,13 +50,13 @@ def _render_banner(
     git_str = (
         "[green]clean/ready[/green]"
         if git_warn is None
-        else f"[yellow]{redact_text(git_warn[:60])}[/yellow]"
+        else f"[yellow]{escape(redact_text(git_warn[:60]))}[/yellow]"
     )
     wt_str = "[green]ON[/green]" if worktree else "[dim]OFF[/dim]"
     body = (
         f"[bold bright_cyan]FORGE[/bold bright_cyan] [dim]v0.1.0 — local-first verifiable coding agent[/dim]\n"
-        f"Repo:      [bold]{repo_root}[/bold] ({git_str})\n"
-        f"Providers: [cyan]{prov_str}[/cyan] | Mode: [bold]{mode.value}[/bold] | Worktree: {wt_str}\n"
+        f"Repo:      [bold]{escape(str(repo_root))}[/bold] ({git_str})\n"
+        f"Providers: [cyan]{escape(prov_str)}[/cyan] | Mode: [bold]{mode.value}[/bold] | Worktree: {wt_str}\n"
         f"[dim]Type a coding task or /help for commands.[/dim]"
     )
     console.print(Panel(body, border_style="bright_cyan", padding=(0, 1)))
@@ -71,14 +72,16 @@ def _print_verdict(console: Console, verdict: FinalVerdict) -> None:
     }.get(verdict.status, "white")
     cost = f"${verdict.cost_usd:.6f}" if verdict.cost_usd is not None else "not measured"
     lines = [
-        f"Session:   {verdict.session_id}",
+        f"Session:   {escape(verdict.session_id)}",
         f"Verdict:   [{color}]{verdict.status.value}[/{color}]",
-        f"Reason:    {redact_text(verdict.reason)}",
-        f"Changes:   {format_diff_stat(verdict.diff_summary)}",
+        f"Reason:    {escape(redact_text(verdict.reason))}",
+        f"Changes:   {escape(format_diff_stat(verdict.diff_summary))}",
         f"Stats:     steps={verdict.steps_used} repairs={verdict.repairs_used} tok={verdict.total_tokens} time={verdict.wall_time_seconds:.2f}s cost={cost}",
     ]
     if verdict.status != VerdictStatus.VERIFIED_PASS:
-        lines.append(f"Next:      /logs {verdict.session_id}  |  /resume {verdict.session_id}")
+        lines.append(
+            f"Next:      /logs {escape(verdict.session_id)}  |  /resume {escape(verdict.session_id)}"
+        )
     console.print(Panel("\n".join(lines), title="Final Verdict", border_style=color))
 
 
@@ -100,13 +103,14 @@ def _execute_task(
         try:
             isolated = wt.create()
         except ForgeError as exc:
-            console.print(f"[bold red]Worktree error:[/bold red] {redact_text(str(exc))}")
+            console.print(f"[bold red]Worktree error:[/bold red] {escape(redact_text(str(exc)))}")
             return
         try:
             _run_with_dashboard(
                 console=console,
                 config=config,
                 repo_root=isolated,
+                mcp_forge_dir=resolve_forge_dir(repo_root, config),
                 task=task,
                 mode=mode,
                 plan_only=False,
@@ -145,6 +149,7 @@ def _run_with_dashboard(
     console: Console,
     config: ForgeConfig,
     repo_root: Path,
+    mcp_forge_dir: Path | None = None,
     task: str,
     mode: RunMode,
     plan_only: bool,
@@ -166,12 +171,13 @@ def _run_with_dashboard(
         explicit_approve_ask=explicit_approve_ask,
         docker_sandbox=docker_sandbox,
     )
-    mcp_manager = mount_configured_mcp(
-        runner.registry,
-        forge_dir=resolve_forge_dir(repo_root, config),
-        repo_root=repo_root,
-    )
+    mcp_manager = None
     try:
+        mcp_manager = mount_configured_mcp(
+            runner.registry,
+            forge_dir=mcp_forge_dir or resolve_forge_dir(repo_root, config),
+            repo_root=repo_root,
+        )
         with dash:
             verdict = runner.run(
                 task,
@@ -180,10 +186,11 @@ def _run_with_dashboard(
                 verify_command=verify_command,
             )
     except ForgeError as exc:
-        console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
         return
     finally:
-        mcp_manager.close()
+        if mcp_manager is not None:
+            mcp_manager.close()
         runner.close()
     _print_verdict(console, verdict)
 
@@ -292,13 +299,15 @@ def run_tui(
             try:
                 validate_session_id(sid)
             except ForgeError as exc:
-                out.print(f"[red]{exc}[/red]")
+                out.print(f"[red]{escape(redact_text(str(exc)))}[/red]")
                 continue
             trace_path = resolve_forge_dir(resolved_repo, config) / "traces" / f"{sid}.jsonl"
             events = TraceWriter.read_events(trace_path, tail=20)
             for ev in events:
                 out.print(
-                    f"[dim]{str(ev.get('ts', ''))[11:19]}[/dim] [cyan]{ev.get('event')}[/cyan] {redact_text(str(ev.get('data'))[:120])}"
+                    f"[dim]{escape(str(ev.get('ts', ''))[11:19])}[/dim] "
+                    f"[cyan]{escape(str(ev.get('event')))}[/cyan] "
+                    f"{escape(redact_text(str(ev.get('data'))[:120]))}"
                 )
             continue
         if raw.startswith("/status "):
@@ -306,7 +315,7 @@ def run_tui(
             try:
                 validate_session_id(sid)
             except ForgeError as exc:
-                out.print(f"[red]{exc}[/red]")
+                out.print(f"[red]{escape(redact_text(str(exc)))}[/red]")
                 continue
             db_path = resolve_forge_dir(resolved_repo, config) / "state.db"
             if not db_path.is_file():
@@ -316,18 +325,20 @@ def run_tui(
                 sess = store.get_session(sid)
                 verd = store.get_verdict(sid)
             if sess is None:
-                out.print(f"[red]Session not found: {sid}[/red]")
+                out.print(f"[red]Session not found: {escape(sid)}[/red]")
             else:
-                out.print(f"{sess.id} | {sess.status} | {sess.mode} | {redact_text(sess.task)}")
+                out.print(
+                    escape(f"{sess.id} | {sess.status} | {sess.mode} | {redact_text(sess.task)}")
+                )
                 if verd:
-                    out.print(f"  verdict={verd.status}: {redact_text(verd.reason)}")
+                    out.print(escape(f"  verdict={verd.status}: {redact_text(verd.reason)}"))
             continue
         if raw.startswith("/resume "):
             sid = raw[8:].strip()
             try:
                 validate_session_id(sid)
             except ForgeError as exc:
-                out.print(f"[red]{exc}[/red]")
+                out.print(f"[red]{escape(redact_text(str(exc)))}[/red]")
                 continue
             dash = LiveDashboard(
                 console=out,
@@ -341,20 +352,23 @@ def run_tui(
                 repo_root=resolved_repo,
                 callbacks=dash.callbacks(),
                 explicit_approve_ask=explicit_approve_ask,
+                docker_sandbox=docker_sandbox,
             )
-            mcp_manager = mount_configured_mcp(
-                runner.registry,
-                forge_dir=resolve_forge_dir(resolved_repo, config),
-                repo_root=resolved_repo,
-            )
+            mcp_manager = None
             try:
+                mcp_manager = mount_configured_mcp(
+                    runner.registry,
+                    forge_dir=resolve_forge_dir(resolved_repo, config),
+                    repo_root=resolved_repo,
+                )
                 with dash:
                     verdict = runner.resume(sid)
             except ForgeError as exc:
-                out.print(f"[red]{redact_text(str(exc))}[/red]")
+                out.print(f"[red]{escape(redact_text(str(exc)))}[/red]")
                 continue
             finally:
-                mcp_manager.close()
+                if mcp_manager is not None:
+                    mcp_manager.close()
                 runner.close()
             _print_verdict(out, verdict)
             continue
@@ -386,7 +400,7 @@ def run_tui(
             )
             continue
         if raw.startswith("/"):
-            out.print(f"[yellow]Unknown command: {raw}. Type /help.[/yellow]")
+            out.print(f"[yellow]Unknown command: {escape(raw)}. Type /help.[/yellow]")
             continue
 
         _execute_task(

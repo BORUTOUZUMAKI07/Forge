@@ -2,13 +2,67 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import socket
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from forge.errors import ToolError
 from forge.safety.redact import redact_obj, redact_text
+from forge.tools.web_fetch import _is_disallowed_ip
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def validate_mcp_url(url: str, *, resolve_dns: bool = False) -> None:
+    """Validate a remote MCP/OAuth endpoint URL against insecure HTTP and SSRF targets.
+
+    - Remote hosts must use `https://`.
+    - `http://` is permitted only for explicit loopback hosts (`localhost`, `127.0.0.1`, `::1`).
+    - Private, link-local, metadata, and non-global IPs are rejected for non-loopback targets.
+    """
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"https", "http"}:
+        raise ToolError(f"Invalid MCP HTTP URL scheme: {cleaned!r}")
+    if parsed.username or parsed.password:
+        raise ToolError("MCP HTTP URL must not contain embedded credentials.")
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ToolError(f"MCP HTTP URL is missing hostname: {cleaned!r}")
+    is_loopback = hostname in _LOOPBACK_HOSTS
+    if parsed.scheme == "http" and not is_loopback:
+        raise ToolError(
+            f"MCP HTTP URL must use https:// for non-loopback host {hostname!r} (got http://)."
+        )
+    if is_loopback:
+        return
+    if hostname == "metadata.google.internal" or hostname.endswith(".local"):
+        raise ToolError(f"MCP HTTP URL blocks internal/metadata host: {hostname!r}")
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if _is_disallowed_ip(str(ip_obj)):
+            raise ToolError(f"MCP HTTP URL blocks non-public IP address: {hostname!r}")
+        return
+    if not resolve_dns:
+        return
+    port = parsed.port if parsed.port is not None else 443
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ToolError(f"MCP HTTP DNS resolution failed for {hostname!r}: {exc}") from exc
+    if not infos:
+        raise ToolError(f"MCP HTTP DNS resolution returned no addresses for {hostname!r}.")
+    for info in infos:
+        ip_str = str(info[4][0])
+        if _is_disallowed_ip(ip_str):
+            raise ToolError(f"MCP HTTP URL {hostname!r} resolves to blocked IP address {ip_str!r}.")
 
 
 class MCPHttpClient:
@@ -26,8 +80,7 @@ class MCPHttpClient:
         client: httpx.Client | None = None,
     ) -> None:
         self.url = url.strip()
-        if not self.url.startswith(("https://", "http://")):
-            raise ToolError(f"Invalid MCP HTTP URL scheme: {self.url!r}")
+        validate_mcp_url(self.url, resolve_dns=False)
         self._headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -52,6 +105,8 @@ class MCPHttpClient:
             self._headers["MCP-Session-Id"] = self.session_id
 
     def _post(self, payload: dict[str, Any]) -> httpx.Response:
+        if self._client is None:
+            validate_mcp_url(self.url, resolve_dns=True)
         active_client = (
             self._client if self._client is not None else httpx.Client(timeout=self.timeout_seconds)
         )
@@ -85,6 +140,8 @@ class MCPHttpClient:
         resume_id = last_event_id or self.last_event_id
         if resume_id:
             headers["Last-Event-ID"] = resume_id
+        if self._client is None:
+            validate_mcp_url(self.url, resolve_dns=True)
         active_client = (
             self._client
             if self._client is not None
@@ -135,6 +192,8 @@ class MCPHttpClient:
         """Send HTTP DELETE with `MCP-Session-Id` to close the remote session cleanly."""
         if not self.session_id:
             return False
+        if self._client is None:
+            validate_mcp_url(self.url, resolve_dns=True)
         active_client = (
             self._client if self._client is not None else httpx.Client(timeout=self.timeout_seconds)
         )

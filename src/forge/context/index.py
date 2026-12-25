@@ -17,7 +17,7 @@ from forge.context.polyglot import POLYGLOT_EXTS, extract_polyglot_facts
 from forge.safety.path_policy import is_sensitive_read_path
 from forge.safety.redact import redact_text
 
-_INDEX_SCHEMA_VERSION = "1"
+_INDEX_SCHEMA_VERSION = "2"
 _MAX_FILE_BYTES = 512_000
 DEFAULT_MAX_INDEX_FILES = 10_000
 DEFAULT_MAX_REFS_PER_FILE = 2_000
@@ -373,6 +373,16 @@ class CodeIndex:
         self._conn.execute("PRAGMA temp_store=MEMORY;")
         self._conn.execute("PRAGMA cache_size=-32000;")
         self._conn.executescript(_BASE_SCHEMA_SQL)
+        row = self._conn.execute(
+            "SELECT value FROM index_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        prev_version = str(row["value"]) if row is not None else ""
+        if prev_version != _INDEX_SCHEMA_VERSION:
+            self._conn.execute("DROP TABLE IF EXISTS fts_chunks")
+            # Clear tracked files so sync() rebuilds external-content FTS rows cleanly.
+            if prev_version:
+                for tbl in ("symbols", "imports", "edges", "refs", "chunks", "files"):
+                    self._conn.execute(f"DELETE FROM {tbl}")  # nosec B608
         self._fts_enabled = self._init_fts()
         self._conn.execute(
             "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('schema_version', ?)",
@@ -385,7 +395,14 @@ class CodeIndex:
             self._conn.execute(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks
-                USING fts5(path, symbol, body, tokenize='unicode61')
+                USING fts5(
+                    path,
+                    symbol,
+                    body,
+                    content='chunks',
+                    content_rowid='id',
+                    tokenize='unicode61'
+                )
                 """
             )
             return True
@@ -437,13 +454,21 @@ class CodeIndex:
         return found, truncated
 
     def _delete_path(self, rel_path: str) -> None:
+        if self._fts_enabled:
+            rows = self._conn.execute(
+                "SELECT id, path, symbol, body FROM chunks WHERE path = ?",
+                (rel_path,),
+            ).fetchall()
+            if rows:
+                self._conn.executemany(
+                    "INSERT INTO fts_chunks(fts_chunks, rowid, path, symbol, body) VALUES('delete', ?, ?, ?, ?)",
+                    [(int(r["id"]), r["path"], r["symbol"], r["body"]) for r in rows],
+                )
         for table in ("symbols", "imports", "edges", "refs", "chunks", "files"):
             self._conn.execute(
                 f"DELETE FROM {table} WHERE path = ?",  # nosec B608
                 (rel_path,),
             )
-        if self._fts_enabled:
-            self._conn.execute("DELETE FROM fts_chunks WHERE path = ?", (rel_path,))
 
     def sync(self) -> dict[str, int]:
         """Incrementally update the index for added, modified, and deleted files."""
@@ -563,14 +588,20 @@ class CodeIndex:
                             chunks.append((rel, "<doc>", line_no, redact_text(part)))
 
                 if chunks:
-                    self._conn.executemany(
-                        "INSERT INTO chunks (path, symbol, line, body) VALUES (?, ?, ?, ?)",
-                        chunks,
-                    )
                     if self._fts_enabled:
+                        for p, s, ln, b in chunks:
+                            cur = self._conn.execute(
+                                "INSERT INTO chunks (path, symbol, line, body) VALUES (?, ?, ?, ?)",
+                                (p, s, ln, b),
+                            )
+                            self._conn.execute(
+                                "INSERT INTO fts_chunks(rowid, path, symbol, body) VALUES (?, ?, ?, ?)",
+                                (cur.lastrowid, p, s, b),
+                            )
+                    else:
                         self._conn.executemany(
-                            "INSERT INTO fts_chunks (path, symbol, body) VALUES (?, ?, ?)",
-                            [(p, s, b) for p, s, _, b in chunks],
+                            "INSERT INTO chunks (path, symbol, line, body) VALUES (?, ?, ?, ?)",
+                            chunks,
                         )
                 indexed += 1
 

@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from forge.errors import ProviderError
+
 
 class ToolCall(BaseModel):
     """Normalized native tool call returned by OpenAI/Anthropic/Groq/OpenRouter."""
@@ -66,8 +68,18 @@ def parse_openai_tool_calls(response_json: dict[str, Any]) -> list[ToolCall]:
         if isinstance(raw_args, str):
             try:
                 parsed = json.loads(raw_args) if raw_args.strip() else {}
-            except json.JSONDecodeError:
-                parsed = {}
+            except json.JSONDecodeError as exc:
+                raise ProviderError(
+                    f"Malformed tool-call JSON arguments for '{name}': {exc}",
+                    retryable=False,
+                    error_kind="malformed_tool_call",
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise ProviderError(
+                    f"Non-object tool-call arguments for '{name}'",
+                    retryable=False,
+                    error_kind="malformed_tool_call",
+                )
         elif isinstance(raw_args, dict):
             parsed = raw_args
         else:
@@ -76,7 +88,7 @@ def parse_openai_tool_calls(response_json: dict[str, Any]) -> list[ToolCall]:
             ToolCall(
                 id=str(item.get("id", "")),
                 name=name,
-                arguments=parsed if isinstance(parsed, dict) else {},
+                arguments=parsed,
             )
         )
     return calls
@@ -165,8 +177,20 @@ def parse_ollama_tool_calls(response_json: dict[str, Any]) -> list[ToolCall]:
         if isinstance(raw_args, str):
             try:
                 parsed = json.loads(raw_args) if raw_args.strip() else {}
-            except json.JSONDecodeError:
-                parsed = {}
+            except json.JSONDecodeError as exc:
+                raise ProviderError(
+                    f"Malformed Ollama tool-call JSON arguments for '{name}': {exc}",
+                    provider="ollama",
+                    retryable=False,
+                    error_kind="malformed_tool_call",
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise ProviderError(
+                    f"Non-object Ollama tool-call arguments for '{name}'",
+                    provider="ollama",
+                    retryable=False,
+                    error_kind="malformed_tool_call",
+                )
         elif isinstance(raw_args, dict):
             parsed = raw_args
         else:
@@ -175,7 +199,7 @@ def parse_ollama_tool_calls(response_json: dict[str, Any]) -> list[ToolCall]:
             ToolCall(
                 id=str(item.get("id") or f"ollama_call_{idx}"),
                 name=name,
-                arguments=parsed if isinstance(parsed, dict) else {},
+                arguments=parsed,
             )
         )
     return calls

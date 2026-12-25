@@ -64,9 +64,14 @@ class AnthropicProvider(ModelProvider):
                 system_parts.append(m.content)
             else:
                 role = "assistant" if m.role == "assistant" else "user"
-                convo.append({"role": role, "content": m.content})
+                if convo and convo[-1]["role"] == role:
+                    convo[-1]["content"] = f"{convo[-1]['content']}\n\n{m.content}"
+                else:
+                    convo.append({"role": role, "content": m.content})
         if not convo:
             convo.append({"role": "user", "content": ""})
+        elif convo[0]["role"] != "user":
+            convo.insert(0, {"role": "user", "content": ""})
         body: dict[str, Any] = {
             "model": model,
             "messages": convo,
@@ -113,7 +118,7 @@ class AnthropicProvider(ModelProvider):
                 json=payload,
                 timeout=timeout_seconds,
             )
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        except (httpx.TransportError, httpx.DecodingError) as exc:
             raise ProviderError(
                 f"anthropic request failed: {redact_text(str(exc))}",
                 provider=self.name,
@@ -139,7 +144,11 @@ class AnthropicProvider(ModelProvider):
             ) from exc
 
         usage = data.get("usage") or {}
-        prompt_tokens = int(usage.get("input_tokens") or 0)
+        prompt_tokens = (
+            int(usage.get("input_tokens") or 0)
+            + int(usage.get("cache_creation_input_tokens") or 0)
+            + int(usage.get("cache_read_input_tokens") or 0)
+        )
         completion_tokens = int(usage.get("output_tokens") or 0)
         total_tokens = prompt_tokens + completion_tokens
         estimated = False
@@ -214,12 +223,26 @@ class AnthropicProvider(ModelProvider):
                     except json.JSONDecodeError:
                         continue
                     etype = event.get("type")
+                    if etype == "error":
+                        err_info = event.get("error") or {}
+                        err_msg = (
+                            err_info.get("message") if isinstance(err_info, dict) else str(err_info)
+                        )
+                        raise ProviderError(
+                            f"anthropic mid-stream error: {redact_text(str(err_msg))}",
+                            provider=self.name,
+                            retryable=True,
+                        )
                     if etype == "message_start":
                         msg = event.get("message") or {}
                         if msg.get("id"):
                             raw_id = str(msg["id"])
                         usage = msg.get("usage") or {}
-                        prompt_tokens = int(usage.get("input_tokens") or prompt_tokens)
+                        prompt_tokens = (
+                            int(usage.get("input_tokens") or 0)
+                            + int(usage.get("cache_creation_input_tokens") or 0)
+                            + int(usage.get("cache_read_input_tokens") or 0)
+                        ) or prompt_tokens
                     elif etype == "content_block_delta":
                         delta = event.get("delta") or {}
                         piece = delta.get("text")
@@ -230,7 +253,7 @@ class AnthropicProvider(ModelProvider):
                     elif etype == "message_delta":
                         usage = event.get("usage") or {}
                         completion_tokens = int(usage.get("output_tokens") or completion_tokens)
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        except (httpx.TransportError, httpx.DecodingError) as exc:
             raise ProviderError(
                 f"anthropic streaming request failed: {redact_text(str(exc))}",
                 provider=self.name,

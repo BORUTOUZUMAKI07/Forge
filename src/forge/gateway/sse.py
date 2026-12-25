@@ -41,6 +41,7 @@ def stream_openai_compatible(
     prompt_tokens = 0
     completion_tokens = 0
     total_tokens = 0
+    cost_usd: float | None = None
 
     try:
         with active_client.stream(
@@ -67,6 +68,16 @@ def stream_openai_compatible(
                     continue
                 if not isinstance(event, dict):
                     continue
+                if event.get("error"):
+                    err_info = event["error"]
+                    err_msg = (
+                        err_info.get("message") if isinstance(err_info, dict) else str(err_info)
+                    )
+                    raise ProviderError(
+                        f"{provider_name} mid-stream error: {redact_text(str(err_msg))}",
+                        provider=provider_name,
+                        retryable=True,
+                    )
                 if event.get("id"):
                     raw_id = str(event["id"])
                 if event.get("model"):
@@ -84,7 +95,10 @@ def stream_openai_compatible(
                     prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
                     completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
                     total_tokens = int(usage.get("total_tokens") or total_tokens)
-    except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+                    raw_cost = usage.get("cost")
+                    if isinstance(raw_cost, int | float):
+                        cost_usd = float(raw_cost)
+    except (httpx.TransportError, httpx.DecodingError) as exc:
         raise ProviderError(
             f"{provider_name} streaming request failed: {redact_text(str(exc))}",
             provider=provider_name,
@@ -110,7 +124,7 @@ def stream_openai_compatible(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
-        cost_usd=None,
+        cost_usd=cost_usd,
         latency_ms=latency_ms,
         raw_id=raw_id,
         tokens_estimated=estimated,
@@ -144,6 +158,7 @@ def stream_openai_with_tools(
     prompt_tokens = 0
     completion_tokens = 0
     total_tokens = 0
+    cost_usd: float | None = None
 
     try:
         with active_client.stream(
@@ -168,6 +183,16 @@ def stream_openai_with_tools(
                     continue
                 if not isinstance(event, dict):
                     continue
+                if event.get("error"):
+                    err_info = event["error"]
+                    err_msg = (
+                        err_info.get("message") if isinstance(err_info, dict) else str(err_info)
+                    )
+                    raise ProviderError(
+                        f"{provider_name} mid-stream tool error: {redact_text(str(err_msg))}",
+                        provider=provider_name,
+                        retryable=True,
+                    )
                 if event.get("id"):
                     raw_id = str(event["id"])
                 if event.get("model"):
@@ -184,10 +209,10 @@ def stream_openai_with_tools(
                     for tc in raw_tcs:
                         if not isinstance(tc, dict):
                             continue
-                        idx = int(tc.get("index", 0))
+                        idx = int(tc.get("index") or 0)
                         slot = assembled_calls.setdefault(idx, {"id": "", "name": "", "args": ""})
-                        if tc.get("id"):
-                            slot["id"] += str(tc["id"])
+                        if tc.get("id") and not slot["id"]:
+                            slot["id"] = str(tc["id"])
                         fn = tc.get("function") or {}
                         if isinstance(fn, dict):
                             if fn.get("name"):
@@ -199,7 +224,10 @@ def stream_openai_with_tools(
                     prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
                     completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
                     total_tokens = int(usage.get("total_tokens") or total_tokens)
-    except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+                    raw_cost = usage.get("cost")
+                    if isinstance(raw_cost, int | float):
+                        cost_usd = float(raw_cost)
+    except (httpx.TransportError, httpx.DecodingError) as exc:
         raise ProviderError(
             f"{provider_name} streaming tool request failed: {redact_text(str(exc))}",
             provider=provider_name,
@@ -219,13 +247,25 @@ def stream_openai_with_tools(
         raw_arg_str = slot["args"].strip()
         try:
             parsed_args = json.loads(raw_arg_str) if raw_arg_str else {}
-        except json.JSONDecodeError:
-            parsed_args = {}
+        except json.JSONDecodeError as exc:
+            raise ProviderError(
+                f"{provider_name} returned malformed tool-call JSON for '{slot['name'].strip()}': {exc}",
+                provider=provider_name,
+                retryable=False,
+                error_kind="malformed_tool_call",
+            ) from exc
+        if not isinstance(parsed_args, dict):
+            raise ProviderError(
+                f"{provider_name} returned non-object tool-call arguments for '{slot['name'].strip()}'",
+                provider=provider_name,
+                retryable=False,
+                error_kind="malformed_tool_call",
+            )
         parsed_calls.append(
             {
                 "id": slot["id"] or f"stream_call_{idx}",
                 "name": slot["name"].strip(),
-                "arguments": parsed_args if isinstance(parsed_args, dict) else {},
+                "arguments": parsed_args,
             }
         )
 
@@ -245,7 +285,7 @@ def stream_openai_with_tools(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
-        cost_usd=None,
+        cost_usd=cost_usd,
         latency_ms=latency_ms,
         raw_id=raw_id,
         tokens_estimated=estimated,

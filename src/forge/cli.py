@@ -257,15 +257,16 @@ def followup(
     ),
 ) -> None:
     """Run a multi-turn follow-up task seeded with a prior session's history and files."""
+    repo_root = repo.resolve()
     config = _load_or_exit(
         overrides={
             "forge_mode": mode,
             "verify_command": verify,
             "max_steps": max_steps,
             "max_repairs": max_repairs,
-        }
+        },
+        repo_root=repo_root,
     )
-    repo_root = repo.resolve()
     if not repo_root.is_dir():
         console.print(f"[bold red]Repo directory not found:[/bold red] {repo_root}")
         raise typer.Exit(code=5)
@@ -317,7 +318,7 @@ def doctor(
         checks.append({"check": name, "status": status, "details": redact_text(details)})
 
     try:
-        config = load_config()
+        config = load_config(repo_root=repo_root)
         add_check("Configuration", "OK", "validated")
     except ConfigError as exc:
         add_check("Configuration", "FAIL", str(exc))
@@ -497,6 +498,7 @@ def run(
     ),
 ) -> None:
     """Run the full Forge agent loop on a task inside a local repository."""
+    repo_root = repo.resolve()
     config = _load_or_exit(
         overrides={
             "forge_mode": mode,
@@ -506,9 +508,9 @@ def run(
             "default_model": model,
             "fast_model": fast_model,
             "rollback_on_fail": rollback_on_fail or None,
-        }
+        },
+        repo_root=repo_root,
     )
-    repo_root = repo.resolve()
     if not repo_root.is_dir():
         console.print(f"[bold red]Repo directory not found:[/bold red] {repo_root}")
         raise typer.Exit(code=5)
@@ -732,10 +734,11 @@ def plan(
     fast_model: str | None = typer.Option(None, "--fast-model", help="Override FAST_MODEL."),
 ) -> None:
     """Gather context and generate a minimal plan without making any edits."""
-    config = _load_or_exit(
-        overrides={"forge_mode": "ask", "default_model": model, "fast_model": fast_model}
-    )
     repo_root = repo.resolve()
+    config = _load_or_exit(
+        overrides={"forge_mode": "ask", "default_model": model, "fast_model": fast_model},
+        repo_root=repo_root,
+    )
     if not repo_root.is_dir():
         console.print(f"[bold red]Repo directory not found:[/bold red] {repo_root}")
         raise typer.Exit(code=5)
@@ -804,7 +807,7 @@ def sessions(
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """List recent Forge sessions stored locally in .forge/state.db."""
-    config = _load_or_exit()
+    config = _load_or_exit(repo_root=repo.resolve())
     forge_dir = resolve_forge_dir(repo.resolve(), config)
     db_path = forge_dir / "state.db"
     if not db_path.is_file():
@@ -844,7 +847,7 @@ def status(
     except ConfigError as exc:
         console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
         raise typer.Exit(code=5) from exc
-    config = _load_or_exit()
+    config = _load_or_exit(repo_root=repo.resolve())
     forge_dir = resolve_forge_dir(repo.resolve(), config)
     db_path = forge_dir / "state.db"
     if not db_path.is_file():
@@ -907,7 +910,7 @@ def logs(
     except ConfigError as exc:
         console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
         raise typer.Exit(code=5) from exc
-    config = _load_or_exit()
+    config = _load_or_exit(repo_root=repo.resolve())
     forge_dir = resolve_forge_dir(repo.resolve(), config)
     trace_path = forge_dir / "traces" / f"{session_id}.jsonl"
     events = TraceWriter.read_events(trace_path, tail=tail)
@@ -990,7 +993,7 @@ def clean(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip interactive confirmation."),
 ) -> None:
     """Remove local .forge artifacts for a repository (or prune old sessions)."""
-    config = _load_or_exit()
+    config = _load_or_exit(repo_root=repo.resolve())
     forge_dir = resolve_forge_dir(repo.resolve(), config)
     if not forge_dir.exists():
         console.print(f"[dim]Nothing to clean at {forge_dir}[/dim]")
@@ -1094,17 +1097,18 @@ def exec_cmd(
     else:
         callbacks = _make_callbacks()
 
-    try:
-        docker_sandbox = _resolve_command_sandbox(
-            sandbox, repo_root, allow_network=config.allow_network_commands
-        )
-    except ConfigError as exc:
-        typer.echo(redact_text(str(exc)), err=True)
-        raise typer.Exit(code=5) from exc
-
     use_wt = worktree or sandbox.strip().lower() == "worktree"
     wt_sandbox = WorktreeSandbox(repo_root) if use_wt else None
     run_repo = wt_sandbox.create() if wt_sandbox is not None else repo_root
+    try:
+        docker_sandbox = _resolve_command_sandbox(
+            sandbox, run_repo, allow_network=config.allow_network_commands
+        )
+    except ConfigError as exc:
+        if wt_sandbox is not None:
+            wt_sandbox.cleanup()
+        typer.echo(redact_text(str(exc)), err=True)
+        raise typer.Exit(code=5) from exc
 
     runner = AgentRunner(
         config=config,
@@ -1154,7 +1158,7 @@ def mcp_list(
     mcp_path = resolve_forge_dir(repo_root, config) / "mcp.json"
     try:
         servers = load_mcp_config(mcp_path, include_disabled=show_all)
-    except ConfigError as exc:
+    except (ConfigError, ValueError) as exc:
         console.print(f"[bold red]MCP config error:[/bold red] {redact_text(str(exc))}")
         raise typer.Exit(code=5) from exc
 
@@ -1232,7 +1236,7 @@ def mcp_add(
             cwd=cwd,
             timeout_seconds=timeout,
         )
-    except ConfigError as exc:
+    except (ConfigError, ValueError) as exc:
         console.print(f"[bold red]MCP config error:[/bold red] {redact_text(str(exc))}")
         raise typer.Exit(code=5) from exc
     save_mcp_server(mcp_path, server)

@@ -17,9 +17,17 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
-from forge.errors import ConfigError
+from forge.errors import ConfigError, ToolError
+from forge.mcp.http_client import validate_mcp_url
 from forge.safety.redact import redact_text
 from forge.store.lock import atomic_write_text
+
+
+def _validate_oauth_url(url: str, *, resolve_dns: bool) -> None:
+    try:
+        validate_mcp_url(url, resolve_dns=resolve_dns)
+    except ToolError as exc:
+        raise ConfigError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -48,6 +56,7 @@ def build_authorization_url(
     state: str | None = None,
 ) -> tuple[str, str]:
     """Return `(authorization_url, state)` ready to open in the user's browser."""
+    _validate_oauth_url(authorize_endpoint, resolve_dns=False)
     csrf_state = state or secrets.token_urlsafe(24)
     params = {
         "response_type": "code",
@@ -73,6 +82,7 @@ def exchange_authorization_code(
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Exchange an OAuth authorization code + PKCE verifier for token JSON."""
+    _validate_oauth_url(token_endpoint, resolve_dns=(client is None))
     payload = {
         "grant_type": "authorization_code",
         "client_id": client_id,
@@ -143,6 +153,7 @@ def refresh_access_token(
     """Exchange an OAuth 2.0 refresh token for a fresh access token."""
     if not refresh_token.strip():
         raise ConfigError("Refresh token must not be empty.")
+    _validate_oauth_url(token_endpoint, resolve_dns=(client is None))
     payload: dict[str, str] = {
         "grant_type": "refresh_token",
         "client_id": client_id,
