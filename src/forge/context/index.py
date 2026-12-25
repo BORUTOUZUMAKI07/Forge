@@ -46,6 +46,21 @@ _TEXT_EXTS: frozenset[str] = frozenset(
         ".tsx",
         ".go",
         ".rs",
+        ".java",
+        ".kt",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".hpp",
+        ".rb",
+        ".php",
+        ".cs",
+        ".swift",
+        ".ex",
+        ".exs",
+        ".sh",
+        ".sql",
         ".md",
         ".toml",
         ".yaml",
@@ -79,7 +94,72 @@ _GENERIC_SYMBOL_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
             re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*[<(]"),
         ),
     ),
+    ".java": (
+        (
+            "class",
+            re.compile(
+                r"^\s*(?:public|private|protected)?\s*(?:abstract|final|static)?\s*(?:class|interface|enum|record)\s+([A-Za-z_]\w*)"
+            ),
+        ),
+    ),
+    ".kt": (
+        (
+            "class",
+            re.compile(
+                r"^\s*(?:data\s+|sealed\s+|open\s+)?(?:class|interface|object)\s+([A-Za-z_]\w*)"
+            ),
+        ),
+        ("function", re.compile(r"^\s*(?:suspend\s+)?fun\s+([A-Za-z_]\w*)\s*[<(]")),
+    ),
+    ".cs": (
+        (
+            "class",
+            re.compile(
+                r"^\s*(?:public|internal|private|protected)?\s*(?:abstract|sealed|static|partial)?\s*(?:class|interface|struct|record|enum)\s+([A-Za-z_]\w*)"
+            ),
+        ),
+    ),
+    ".rb": (
+        ("class", re.compile(r"^\s*(?:class|module)\s+([A-Za-z_][\w:]*)")),
+        ("function", re.compile(r"^\s*def\s+(?:self\.)?([A-Za-z_]\w*[!?=]?)")),
+    ),
+    ".php": (
+        (
+            "class",
+            re.compile(
+                r"^\s*(?:final\s+|abstract\s+)?(?:class|interface|trait|enum)\s+([A-Za-z_]\w*)"
+            ),
+        ),
+        (
+            "function",
+            re.compile(
+                r"^\s*(?:public|private|protected|static|\s)*function\s+([A-Za-z_]\w*)\s*\("
+            ),
+        ),
+    ),
+    ".swift": (
+        (
+            "class",
+            re.compile(
+                r"^\s*(?:public|internal|private|fileprivate|final|\s)*(?:class|struct|enum|protocol|actor)\s+([A-Za-z_]\w*)"
+            ),
+        ),
+        (
+            "function",
+            re.compile(
+                r"^\s*(?:public|internal|private|fileprivate|static|\s)*func\s+([A-Za-z_]\w*)\s*[<(]"
+            ),
+        ),
+    ),
+    ".ex": (
+        ("class", re.compile(r"^\s*defmodule\s+([A-Za-z_][\w.]*)")),
+        ("function", re.compile(r"^\s*defp?\s+([A-Za-z_]\w*[!?]?)")),
+    ),
+    ".cpp": (("class", re.compile(r"^\s*(?:class|struct)\s+([A-Za-z_]\w*)\s*(?:[:{]|final\b)")),),
 }
+_GENERIC_SYMBOL_PATTERNS[".exs"] = _GENERIC_SYMBOL_PATTERNS[".ex"]
+_GENERIC_SYMBOL_PATTERNS[".hpp"] = _GENERIC_SYMBOL_PATTERNS[".cpp"]
+_GENERIC_SYMBOL_PATTERNS[".cc"] = _GENERIC_SYMBOL_PATTERNS[".cpp"]
 _GENERIC_SYMBOL_PATTERNS[".jsx"] = _GENERIC_SYMBOL_PATTERNS[".js"]
 _GENERIC_SYMBOL_PATTERNS[".ts"] = (
     *_GENERIC_SYMBOL_PATTERNS[".js"],
@@ -487,7 +567,11 @@ class CodeIndex:
                     continue
 
                 text = raw.decode("utf-8", errors="replace")
-                self._delete_path(rel)
+                # Only delete existing rows when updating a previously indexed file.
+                # On cold sync (prev is None), calling DELETE on FTS5 virtual tables
+                # triggers an O(N) full-table scan per file (O(N^2) overall).
+                if prev is not None:
+                    self._delete_path(rel)
                 self._conn.execute(
                     "INSERT INTO files (path, mtime, size, sha256) VALUES (?, ?, ?, ?)",
                     (rel, st.st_mtime, st.st_size, digest),

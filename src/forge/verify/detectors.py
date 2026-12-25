@@ -16,10 +16,30 @@ class DetectedCheck:
     source: str
 
 
+def _has_competing_non_python_manifest(repo_root: Path) -> bool:
+    for fname in (
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "Package.swift",
+        "mix.exs",
+        "composer.json",
+        "Gemfile",
+    ):
+        if (repo_root / fname).is_file():
+            return True
+    return any(repo_root.glob("*.sln")) or any(repo_root.glob("*.csproj"))
+
+
 def _has_python_tests(repo_root: Path) -> bool:
     for dname in ("tests", "testing", "test"):
         test_dir = repo_root / dname
-        if test_dir.is_dir() and any(test_dir.rglob("*.py")):
+        if test_dir.is_dir() and any(
+            p.is_file() for p in (*test_dir.rglob("test_*.py"), *test_dir.rglob("*_test.py"))
+        ):
             return True
     if any(p.is_file() for p in repo_root.glob("test_*.py")):
         return True
@@ -32,15 +52,21 @@ def _detect_python(repo_root: Path) -> list[DetectedCheck]:
     pyproject_text = (
         pyproject.read_text(encoding="utf-8", errors="replace") if pyproject.is_file() else ""
     )
-    has_py_files = (
-        any(repo_root.glob("*.py")) or (repo_root / "src").is_dir() or _has_python_tests(repo_root)
-    )
-    if not (
+    has_manifest = (
         pyproject.is_file()
         or (repo_root / "pytest.ini").is_file()
         or (repo_root / "setup.py").is_file()
+        or (repo_root / "setup.cfg").is_file()
+        or (repo_root / "tox.ini").is_file()
         or (repo_root / "requirements.txt").is_file()
-        or _has_python_tests(repo_root)
+    )
+    has_py_files = (
+        any(repo_root.glob("*.py")) or (repo_root / "src").is_dir() or _has_python_tests(repo_root)
+    )
+    # Avoid classifying C/C++/Rust/Go/etc. repos as Python just because a helper
+    # Python script lives inside tests/.
+    if not has_manifest and (
+        _has_competing_non_python_manifest(repo_root) or not _has_python_tests(repo_root)
     ):
         return checks
     if not has_py_files and not pyproject.is_file():
@@ -126,6 +152,69 @@ def _detect_rust(repo_root: Path) -> list[DetectedCheck]:
     return [DetectedCheck(command="cargo test", kind="test", source="Cargo.toml")]
 
 
+def _detect_java_jvm(repo_root: Path) -> list[DetectedCheck]:
+    if (repo_root / "build.gradle").is_file() or (repo_root / "build.gradle.kts").is_file():
+        cmd = "./gradlew test" if (repo_root / "gradlew").is_file() else "gradle test"
+        return [DetectedCheck(command=cmd, kind="test", source="gradle")]
+    if (repo_root / "pom.xml").is_file():
+        cmd = "./mvnw test" if (repo_root / "mvnw").is_file() else "mvn test"
+        return [DetectedCheck(command=cmd, kind="test", source="pom.xml")]
+    return []
+
+
+def _detect_cpp_cmake(repo_root: Path) -> list[DetectedCheck]:
+    if (repo_root / "CMakeLists.txt").is_file():
+        return [
+            DetectedCheck(command="ctest --output-on-failure", kind="test", source="CMakeLists.txt")
+        ]
+    return []
+
+
+def _detect_ruby(repo_root: Path) -> list[DetectedCheck]:
+    if not ((repo_root / "Gemfile").is_file() or (repo_root / "Rakefile").is_file()):
+        return []
+    has_bundler = (repo_root / "Gemfile").is_file()
+    if (repo_root / "spec").is_dir():
+        cmd = "bundle exec rspec" if has_bundler else "rspec"
+        return [DetectedCheck(command=cmd, kind="test", source="ruby-spec")]
+    cmd = "bundle exec rake test" if has_bundler else "rake test"
+    return [DetectedCheck(command=cmd, kind="test", source="ruby-rake")]
+
+
+def _detect_php(repo_root: Path) -> list[DetectedCheck]:
+    composer = repo_root / "composer.json"
+    if not composer.is_file():
+        return []
+    if (repo_root / "phpunit.xml").is_file() or (repo_root / "phpunit.xml.dist").is_file():
+        return [DetectedCheck(command="vendor/bin/phpunit", kind="test", source="composer.json")]
+    try:
+        data = json.loads(composer.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    scripts = data.get("scripts")
+    if isinstance(scripts, dict) and isinstance(scripts.get("test"), str):
+        return [DetectedCheck(command="composer test", kind="test", source="composer.json")]
+    return []
+
+
+def _detect_dotnet(repo_root: Path) -> list[DetectedCheck]:
+    if any(repo_root.glob("*.sln")) or any(repo_root.glob("*.csproj")):
+        return [DetectedCheck(command="dotnet test", kind="test", source="dotnet")]
+    return []
+
+
+def _detect_swift(repo_root: Path) -> list[DetectedCheck]:
+    if (repo_root / "Package.swift").is_file():
+        return [DetectedCheck(command="swift test", kind="test", source="Package.swift")]
+    return []
+
+
+def _detect_elixir(repo_root: Path) -> list[DetectedCheck]:
+    if (repo_root / "mix.exs").is_file():
+        return [DetectedCheck(command="mix test", kind="test", source="mix.exs")]
+    return []
+
+
 def detect_verification_commands(repo_root: Path) -> list[DetectedCheck]:
     """Detect ordered verification commands (static checks first, then tests)."""
     checks: list[DetectedCheck] = []
@@ -133,4 +222,11 @@ def detect_verification_commands(repo_root: Path) -> list[DetectedCheck]:
     checks.extend(_detect_node(repo_root))
     checks.extend(_detect_go(repo_root))
     checks.extend(_detect_rust(repo_root))
+    checks.extend(_detect_java_jvm(repo_root))
+    checks.extend(_detect_cpp_cmake(repo_root))
+    checks.extend(_detect_ruby(repo_root))
+    checks.extend(_detect_php(repo_root))
+    checks.extend(_detect_dotnet(repo_root))
+    checks.extend(_detect_swift(repo_root))
+    checks.extend(_detect_elixir(repo_root))
     return checks

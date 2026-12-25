@@ -140,3 +140,89 @@ def test_python_ast_helpers_suppress_syntax_warnings(tmp_path: Path) -> None:
             idx.sync()
 
     assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]
+
+
+def test_detector_polyglot_ecosystems_and_no_false_pytest_on_cpp(tmp_path: Path) -> None:
+    # C++ repo (like nlohmann/json) with CMakeLists.txt and helper .py under tests/ must NOT detect pytest.
+    cpp_repo = tmp_path / "cpp_app"
+    (cpp_repo / "tests" / "abi").mkdir(parents=True)
+    (cpp_repo / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.16)\n", encoding="utf-8"
+    )
+    (cpp_repo / "tests" / "abi" / "check.py").write_text("print('helper')\n", encoding="utf-8")
+    cpp_cmds = [c.command for c in detect_verification_commands(cpp_repo)]
+    assert "ctest --output-on-failure" in cpp_cmds
+    assert not any("pytest" in c for c in cpp_cmds)
+
+    # Java (Gradle wrapper), Maven, Ruby, PHP, .NET, Swift, Elixir.
+    gradle_repo = tmp_path / "java_gradle"
+    gradle_repo.mkdir()
+    (gradle_repo / "build.gradle.kts").write_text("", encoding="utf-8")
+    (gradle_repo / "gradlew").write_text("", encoding="utf-8")
+    assert [c.command for c in detect_verification_commands(gradle_repo)] == ["./gradlew test"]
+
+    mvn_repo = tmp_path / "java_mvn"
+    mvn_repo.mkdir()
+    (mvn_repo / "pom.xml").write_text("<project/>", encoding="utf-8")
+    assert [c.command for c in detect_verification_commands(mvn_repo)] == ["mvn test"]
+
+    ruby_repo = tmp_path / "ruby_app"
+    (ruby_repo / "spec").mkdir(parents=True)
+    (ruby_repo / "Gemfile").write_text("", encoding="utf-8")
+    assert [c.command for c in detect_verification_commands(ruby_repo)] == ["bundle exec rspec"]
+
+    php_repo = tmp_path / "php_app"
+    php_repo.mkdir()
+    (php_repo / "composer.json").write_text("{}", encoding="utf-8")
+    (php_repo / "phpunit.xml.dist").write_text("", encoding="utf-8")
+    assert [c.command for c in detect_verification_commands(php_repo)] == ["vendor/bin/phpunit"]
+
+    dotnet_repo = tmp_path / "dotnet_app"
+    dotnet_repo.mkdir()
+    (dotnet_repo / "App.sln").write_text("", encoding="utf-8")
+    assert [c.command for c in detect_verification_commands(dotnet_repo)] == ["dotnet test"]
+
+    swift_repo = tmp_path / "swift_app"
+    swift_repo.mkdir()
+    (swift_repo / "Package.swift").write_text("", encoding="utf-8")
+    assert [c.command for c in detect_verification_commands(swift_repo)] == ["swift test"]
+
+    elixir_repo = tmp_path / "elixir_app"
+    elixir_repo.mkdir()
+    (elixir_repo / "mix.exs").write_text("", encoding="utf-8")
+    assert [c.command for c in detect_verification_commands(elixir_repo)] == ["mix test"]
+
+
+def test_index_covers_multi_language_sources_and_skips_cold_delete(tmp_path: Path) -> None:
+    from forge.context.index import CodeIndex
+
+    (tmp_path / "Demo.java").write_text("public class DemoService {\n}\n", encoding="utf-8")
+    (tmp_path / "widget.rb").write_text(
+        "class Widget\n  def render\n  end\nend\n", encoding="utf-8"
+    )
+    (tmp_path / "Mod.ex").write_text(
+        "defmodule MyApp.Router do\n  def call(x), do: x\nend\n", encoding="utf-8"
+    )
+    (tmp_path / "Prog.cs").write_text("public class Runner {}\n", encoding="utf-8")
+    (tmp_path / "Cli.swift").write_text("public struct Parser {}\n", encoding="utf-8")
+    (tmp_path / "Client.php").write_text("class HttpClient {}\n", encoding="utf-8")
+
+    with CodeIndex(tmp_path) as idx:
+        sync = idx.sync()
+        assert sync["indexed"] == 6
+        names = {str(r[0]) for r in idx._conn.execute("SELECT name FROM symbols").fetchall()}
+        assert {
+            "DemoService",
+            "Widget",
+            "render",
+            "MyApp.Router",
+            "call",
+            "Runner",
+            "Parser",
+            "HttpClient",
+        } <= names
+        # Incremental update + delete still works cleanly after cold-sync delete skip.
+        (tmp_path / "Demo.java").unlink()
+        sync2 = idx.sync()
+        assert sync2["removed"] == 1
+        assert idx.find_definition("DemoService") == []
