@@ -201,6 +201,7 @@ class AnthropicProvider(ModelProvider):
         start = time.perf_counter()
         client, should_close = self._get_client(timeout_seconds)
         chunks: list[str] = []
+        model_used = chosen_model
         raw_id: str | None = None
         prompt_tokens = 0
         completion_tokens = 0
@@ -222,6 +223,8 @@ class AnthropicProvider(ModelProvider):
                         event = json.loads(line[5:].strip())
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(event, dict):
+                        continue
                     etype = event.get("type")
                     if etype == "error":
                         err_info = event.get("error") or {}
@@ -237,6 +240,8 @@ class AnthropicProvider(ModelProvider):
                         msg = event.get("message") or {}
                         if msg.get("id"):
                             raw_id = str(msg["id"])
+                        if msg.get("model"):
+                            model_used = str(msg["model"])
                         usage = msg.get("usage") or {}
                         prompt_tokens = (
                             int(usage.get("input_tokens") or 0)
@@ -278,7 +283,7 @@ class AnthropicProvider(ModelProvider):
         return ModelResponse(
             text=text,
             provider=self.name,
-            model=chosen_model,
+            model=model_used,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,

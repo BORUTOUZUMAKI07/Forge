@@ -70,13 +70,13 @@ class _OfflineScriptedProvider(ModelProvider):
                 {
                     "action": "apply_patch",
                     "unified_diff": _TOY_FAIL_FIX_PATCH,
-                    "reason": "Apply known offline fix to calculator.py",
+                    "summary": "Apply known offline fix to calculator.py",
                 }
             )
         return json.dumps(
             {
                 "action": "verify",
-                "reason": "Run deterministic verification checks",
+                "summary": "Run deterministic verification checks",
             }
         )
 

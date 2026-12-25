@@ -18,7 +18,9 @@ from forge.tools.registry import ToolRegistry
 
 
 def load_mcp_oauth_token(token_path: Path, server_name: str) -> str | None:
-    """Read a previously stored OAuth access token for an MCP server, if present."""
+    """Read a previously stored non-expired OAuth access token for an MCP server, if present."""
+    import time
+
     if not token_path.is_file():
         return None
     try:
@@ -29,6 +31,13 @@ def load_mcp_oauth_token(token_path: Path, server_name: str) -> str | None:
         return None
     entry = store.get(server_name)
     if not isinstance(entry, dict):
+        return None
+    expires_at = entry.get("expires_at")
+    if (
+        not isinstance(expires_at, bool)
+        and isinstance(expires_at, int | float)
+        and expires_at <= time.time()
+    ):
         return None
     token = entry.get("access_token")
     return str(token) if isinstance(token, str) and token.strip() else None
@@ -186,9 +195,11 @@ class MCPManager:
     def start_and_mount(self, registry: ToolRegistry) -> dict[str, list[str]]:
         """Start enabled MCP servers and mount their capabilities under `mcp_<server>__<tool>`."""
         mounted: dict[str, list[str]] = {}
+        self.last_errors.clear()
         for cfg in self.configured_servers():
-            client = self._build_client(cfg)
+            client: MCPClientProtocol | None = None
             try:
+                client = self._build_client(cfg)
                 init = client.start()
                 capabilities = init.get("capabilities") if isinstance(init, dict) else {}
                 names = mount_mcp_capabilities(
@@ -200,7 +211,8 @@ class MCPManager:
                 self._clients[cfg.name] = client
                 mounted[cfg.name] = names
             except Exception as exc:
-                self._close_client(client)
+                if client is not None:
+                    self._close_client(client)
                 # Keep health/runtime failures visible without leaking tokens or paths.
                 mounted[cfg.name] = []
                 self.last_errors[cfg.name] = redact_text(str(exc))[:200]
@@ -224,8 +236,9 @@ class MCPManager:
                     }
                 )
                 continue
-            client = self._build_client(cfg)
+            client: MCPClientProtocol | None = None
             try:
+                client = self._build_client(cfg)
                 init = client.start()
                 capabilities = init.get("capabilities") if isinstance(init, dict) else None
                 cap_names = (
@@ -260,7 +273,8 @@ class MCPManager:
                     }
                 )
             finally:
-                self._close_client(client)
+                if client is not None:
+                    self._close_client(client)
         return results
 
     def close(self) -> None:

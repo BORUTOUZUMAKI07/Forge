@@ -6,12 +6,29 @@ import hashlib
 import shutil
 import subprocess
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT / "dist"
-_FORBIDDEN_NAMES = (".env", ".forge/", "state.db", "index.db", ".pem", "id_rsa")
+_FORBIDDEN_BASENAMES = frozenset({".env", "state.db", "index.db", "id_rsa", "id_ed25519"})
+_FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+
+
+def _is_forbidden_member(raw_name: str) -> bool:
+    norm = raw_name.replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = [p.lower() for p in norm.split("/")]
+    base = parts[-1]
+    if base in {".env.example", ".env.sample", ".env.template"}:
+        return False
+    if ".forge" in parts:
+        return True
+    if base in _FORBIDDEN_BASENAMES or (base.startswith(".env.") and not base.endswith(".example")):
+        return True
+    return base.endswith(_FORBIDDEN_SUFFIXES)
 
 
 def _sha256(path: Path) -> str:
@@ -24,14 +41,16 @@ def _sha256(path: Path) -> str:
 
 def _verify_wheel_clean(wheel_path: Path) -> None:
     with zipfile.ZipFile(wheel_path, "r") as zf:
-        bad = [
-            name
-            for name in zf.namelist()
-            if any((name == f or name.endswith("/" + f) or f in name) for f in _FORBIDDEN_NAMES)
-            and not name.endswith(".env.example")
-        ]
+        bad = [name for name in zf.namelist() if _is_forbidden_member(name)]
     if bad:
         raise RuntimeError(f"Forbidden secret/runtime file(s) found inside wheel: {bad}")
+
+
+def _verify_sdist_clean(sdist_path: Path) -> None:
+    with tarfile.open(sdist_path, "r:gz") as tf:
+        bad = [m.name for m in tf.getmembers() if _is_forbidden_member(m.name)]
+    if bad:
+        raise RuntimeError(f"Forbidden secret/runtime file(s) found inside sdist: {bad}")
 
 
 def main() -> int:
@@ -58,6 +77,8 @@ def main() -> int:
     for art in artifacts:
         if art.suffix == ".whl":
             _verify_wheel_clean(art)
+        elif art.name.endswith(".tar.gz"):
+            _verify_sdist_clean(art)
         digest = _sha256(art)
         checksum_lines.append(f"{digest}  {art.name}")
         print(f"  {digest}  {art.name}")

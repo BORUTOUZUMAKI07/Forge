@@ -65,4 +65,6 @@ jobs:
         run: uvx bandit -r src/forge -ll -q
 
       - name: Dependency audit (pip-audit)
-        run: uvx pip-audit --strict --progress-spinner off
+        run: |
+          uv export --no-hashes --format requirements-txt --output-file /tmp/forge-reqs.txt
+          uvx pip-audit -r /tmp/forge-reqs.txt --strict --progress-spinner off

@@ -130,6 +130,15 @@ class ForgeConfig(BaseModel):
             raise ValueError("FORGE_DIR must not be empty")
         return cleaned
 
+    @field_validator("max_cost_usd")
+    @classmethod
+    def _validate_max_cost(cls, v: float) -> float:
+        import math
+
+        if not math.isfinite(v) or v < 0.0:
+            raise ValueError("MAX_COST_USD must be a finite number >= 0")
+        return v
+
     @field_validator("provider_order", mode="before")
     @classmethod
     def _validate_provider_order(cls, v: Any) -> list[str]:
@@ -137,7 +146,8 @@ class ForgeConfig(BaseModel):
             items = [p.strip().lower() for p in v.split(",") if p.strip()]
             chosen = items or list(PROVIDER_ORDER_DEFAULT)
         elif isinstance(v, list):
-            chosen = [str(p).strip().lower() for p in v if str(p).strip()]
+            items = [str(p).strip().lower() for p in v if str(p).strip()]
+            chosen = items or list(PROVIDER_ORDER_DEFAULT)
         else:
             raise ValueError(f"Invalid provider_order: {v!r}")
         unknown = [p for p in chosen if p not in PROVIDER_ORDER_DEFAULT]
@@ -146,7 +156,7 @@ class ForgeConfig(BaseModel):
                 f"Unknown provider(s) in provider_order: {', '.join(unknown)}. "
                 f"Supported: {', '.join(PROVIDER_ORDER_DEFAULT)}"
             )
-        return chosen
+        return list(dict.fromkeys(chosen))
 
     def secret_values(self) -> list[str]:
         """Return all configured non-empty secret values for redaction registration."""
@@ -286,6 +296,14 @@ _PROJECT_CONFIG_DENY_FIELDS: frozenset[str] = frozenset(
         "forge_dir",
         "web_search_enabled",
         "web_fetch_enabled",
+        "ollama_base_url",
+        "ollama_model",
+        "provider_order",
+        "max_cost_usd",
+        "max_tokens_per_run",
+        "max_prompt_tokens",
+        "max_completion_tokens",
+        "max_wall_time_seconds",
     }
 )
 
@@ -345,8 +363,9 @@ def load_config(
     # 1. Optional project TOML config (lowest precedence above defaults; secrets ignored)
     merged.update(_load_toml_config(project_config, repo_root=repo_root))
 
-    # 2. Optional .env file
-    file_env = _load_dotenv_file(env_file if env_file is not None else Path(".env"))
+    # 2. Optional .env file (default to repo_root/.env when repo_root is provided)
+    default_env_file = (repo_root / ".env") if repo_root is not None else Path(".env")
+    file_env = _load_dotenv_file(env_file if env_file is not None else default_env_file)
     # 3. Process env (or injected env mapping for tests)
     source_env: Mapping[str, str] = os.environ if env is None else env
 
@@ -357,13 +376,16 @@ def load_config(
     # Register all sensitive env values for redaction immediately
     get_default_redactor().add_env_secrets(combined_env)
 
+    _CLEARABLE_STR_FIELDS = frozenset(
+        {"verify_command", "default_model", "fast_model", "ollama_model", "provider_order"}
+    )
     for env_key, field_name in _ENV_KEY_MAP.items():
         if env_key in combined_env:
             raw_val = combined_env[env_key]
             if field_name in _SECRET_FIELDS:
                 stripped = raw_val.strip()
                 merged[field_name] = SecretStr(stripped) if stripped else None
-            elif raw_val != "" or field_name == "verify_command":
+            elif raw_val != "" or field_name in _CLEARABLE_STR_FIELDS:
                 merged[field_name] = raw_val
 
     # 3. CLI overrides (highest precedence; ignore None values)

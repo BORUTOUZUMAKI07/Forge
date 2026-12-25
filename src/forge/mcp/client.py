@@ -61,8 +61,11 @@ class MCPStdioClient:
             if not isinstance(parsed, dict) or "id" not in parsed:
                 continue
             raw_id = parsed.get("id")
-            if isinstance(raw_id, int):
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool):
                 with self._cond:
+                    if raw_id in getattr(self, "_timed_out_ids", set()):
+                        self._timed_out_ids.discard(raw_id)
+                        continue
                     self._responses[raw_id] = parsed
                     self._cond.notify_all()
 
@@ -70,9 +73,12 @@ class MCPStdioClient:
         """Launch the MCP server subprocess and perform the JSON-RPC `initialize` handshake."""
         if not self.command:
             raise ToolError("MCP server command must not be empty.")
+        if self._proc is not None:
+            self.close()
         env = build_sanitized_env(allow_keys=self.env_allowlist, cwd=self.cwd)
         self._closed = False
         self._responses.clear()
+        self._timed_out_ids: set[int] = set()
         self._proc = subprocess.Popen(
             self.command,
             cwd=self.cwd,
@@ -102,18 +108,26 @@ class MCPStdioClient:
             raise
 
     def _notify(self, method: str, params: dict[str, Any]) -> None:
-        if self._proc is None or self._proc.stdin is None:
+        with self._cond:
+            proc = self._proc
+            closed = self._closed
+        if closed or proc is None or proc.stdin is None:
             raise ToolError("MCP server is not started.")
         payload = json.dumps({"jsonrpc": "2.0", "method": method, "params": params})
-        with self._write_lock:
-            self._proc.stdin.write(payload + "\n")
-            self._proc.stdin.flush()
+        try:
+            with self._write_lock:
+                proc.stdin.write(payload + "\n")
+                proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise ToolError(f"MCP notify failed for {method}: {exc}") from exc
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Send a JSON-RPC 2.0 request and return the redacted `result` dictionary."""
-        if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
-            raise ToolError("MCP server is not started.")
-        with self._lock:
+        with self._cond:
+            proc = self._proc
+            closed = self._closed
+            if closed or proc is None or proc.stdin is None or proc.stdout is None:
+                raise ToolError("MCP server is not started.")
             req_id = self._next_id
             self._next_id += 1
         message = {
@@ -122,9 +136,12 @@ class MCPStdioClient:
             "method": method,
             "params": params or {},
         }
-        with self._write_lock:
-            self._proc.stdin.write(json.dumps(message) + "\n")
-            self._proc.stdin.flush()
+        try:
+            with self._write_lock:
+                proc.stdin.write(json.dumps(message) + "\n")
+                proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise ToolError(f"MCP request write failed for {method}: {exc}") from exc
 
         deadline = time.monotonic() + self.timeout_seconds
         with self._cond:
@@ -135,6 +152,10 @@ class MCPStdioClient:
                     )
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if not hasattr(self, "_timed_out_ids"):
+                        self._timed_out_ids = set()
+                    if len(self._timed_out_ids) < 256:
+                        self._timed_out_ids.add(req_id)
                     raise ToolError(
                         f"MCP request timed out after {self.timeout_seconds:.1f}s waiting for {method}."
                     )
@@ -182,10 +203,12 @@ class MCPStdioClient:
         return self.start()
 
     def close(self) -> None:
-        proc = self._proc
-        if proc is None:
-            return
         with self._cond:
+            proc = self._proc
+            if proc is None:
+                self._closed = True
+                return
+            self._proc = None
             self._closed = True
             self._cond.notify_all()
         with contextlib.suppress(OSError):
@@ -198,13 +221,13 @@ class MCPStdioClient:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.kill()
                 proc.wait(timeout=1.0)
-        for pipe in (proc.stdout, proc.stderr):
-            with contextlib.suppress(OSError):
-                if pipe:
-                    pipe.close()
         if self._reader_thread is not None and self._reader_thread.is_alive():
             self._reader_thread.join(timeout=1.0)
-        self._proc = None
+        if self._reader_thread is None or not self._reader_thread.is_alive():
+            for pipe in (proc.stdout, proc.stderr):
+                with contextlib.suppress(OSError):
+                    if pipe:
+                        pipe.close()
 
     def __enter__(self) -> MCPStdioClient:
         self.start()

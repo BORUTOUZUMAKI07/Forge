@@ -106,6 +106,9 @@ def encode_lsp_message(payload: dict[str, Any]) -> bytes:
     return header + body
 
 
+_MAX_LSP_MESSAGE_BYTES = 64 * 1024 * 1024
+
+
 def read_lsp_message(stream: Any) -> dict[str, Any] | None:
     """Decode one LSP Content-Length framed JSON message from a binary stream."""
     content_length = 0
@@ -121,12 +124,17 @@ def read_lsp_message(stream: Any) -> dict[str, Any] | None:
                 content_length = int(decoded.split(":", 1)[1].strip())
             except ValueError:
                 return None
-    if content_length <= 0:
+    if content_length <= 0 or content_length > _MAX_LSP_MESSAGE_BYTES:
         return None
-    raw_body = stream.read(content_length)
-    if not raw_body:
-        return None
-    parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
+    remaining = content_length
+    chunks: list[bytes] = []
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    parsed = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
     return parsed if isinstance(parsed, dict) else None
 
 
@@ -172,9 +180,37 @@ class LSPClient:
                             self._diag_versions[norm] = self._diag_versions.get(norm, 0) + 1
                             self._cond.notify_all()
                 continue
+            if "id" in msg and "method" in msg:
+                # Reply to server-initiated requests (e.g. client/registerCapability)
+                # so conforming LSP servers do not stall waiting for a response.
+                raw_id = msg.get("id")
+                method = str(msg.get("method", ""))
+                reply: dict[str, Any]
+                if method in {
+                    "client/registerCapability",
+                    "client/unregisterCapability",
+                    "window/workDoneProgress/create",
+                }:
+                    reply = {"jsonrpc": "2.0", "id": raw_id, "result": None}
+                elif method == "workspace/configuration":
+                    items = (msg.get("params") or {}).get("items") or []
+                    reply = {"jsonrpc": "2.0", "id": raw_id, "result": [None for _ in items]}
+                else:
+                    reply = {
+                        "jsonrpc": "2.0",
+                        "id": raw_id,
+                        "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    }
+                with contextlib.suppress(OSError, ValueError):
+                    proc = self._proc
+                    if proc is not None and proc.stdin is not None:
+                        with self._write_lock:
+                            proc.stdin.write(encode_lsp_message(reply))
+                            proc.stdin.flush()
+                continue
             if "id" in msg and "method" not in msg:
                 raw_id = msg.get("id")
-                if isinstance(raw_id, int):
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool):
                     with self._cond:
                         if "error" in msg and msg["error"] is not None:
                             self._responses[raw_id] = {"__lsp_error__": msg["error"]}

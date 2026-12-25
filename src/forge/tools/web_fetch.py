@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import html
 import ipaddress
 import re
 import socket
 import time
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
@@ -51,7 +53,7 @@ def validate_public_url(url: str) -> str:
     port = parsed.port if parsed.port is not None else default_port
     if port not in ALLOWED_PORTS:
         raise PolicyError(f"web_fetch only allows ports {sorted(ALLOWED_PORTS)} (got {port}).")
-    lowered = hostname.lower()
+    lowered = hostname.lower().rstrip(".")
     if lowered in {"localhost", "metadata.google.internal"} or lowered.endswith(".local"):
         raise PolicyError(f"web_fetch blocks local/internal host: {hostname}")
 
@@ -119,7 +121,7 @@ def fetch_public_url(
     current_url = url
     own_client = client is None
     active_client = (
-        httpx.Client(timeout=min(15.0, timeout_seconds), follow_redirects=False)
+        httpx.Client(timeout=min(15.0, timeout_seconds), follow_redirects=False, trust_env=False)
         if own_client
         else client
     )
@@ -143,7 +145,6 @@ def fetch_public_url(
                     if not location:
                         raise PolicyError("Redirect response missing Location header.")
                     next_url = urljoin(current_url, location)
-                    validate_public_url(next_url)
                     current_url = next_url
                     continue
                 resp.raise_for_status()
@@ -171,10 +172,36 @@ def fetch_public_url(
             active_client.close()
 
 
+class _TextExtractor(HTMLParser):
+    """Single-pass O(N) HTML-to-text parser ignoring script/style content."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        if tag.lower() in {"script", "style"}:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        return re.sub(r"\s+", " ", html.unescape(" ".join(self._parts))).strip()
+
+
 def _html_to_text(raw: str) -> str:
-    cleaned = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", raw)
-    cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    parser = _TextExtractor()
+    parser.feed(raw)
+    parser.close()
+    return parser.text()
 
 
 class WebFetchTool(Tool):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import subprocess
@@ -11,8 +12,10 @@ from typing import Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from forge.agent.loop import AgentCallbacks, AgentRunner, format_diff_stat
 from forge.config import ForgeConfig, load_config, resolve_forge_dir
@@ -46,10 +49,11 @@ from forge.mcp.oauth import (
     load_mcp_token_entry,
     refresh_access_token,
     save_mcp_token,
+    verify_oauth_state,
 )
 from forge.safety.approvals import ApprovalManager
 from forge.safety.path_policy import is_sensitive_read_path, validate_session_id
-from forge.safety.redact import redact_text
+from forge.safety.redact import redact_obj, redact_text
 from forge.sandbox.container import DockerSandbox
 from forge.sandbox.os_sandbox import OSSandbox
 from forge.sandbox.worktree import WorktreeSandbox
@@ -628,22 +632,27 @@ def run(
                 rollback_on_fail=rollback_on_fail or config.rollback_on_fail,
             )
     except (ConfigError, PolicyError) as exc:
-        console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
     except ForgeError as exc:
-        console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=exc.exit_code) from exc
     finally:
         if mcp_client is not None:
-            mcp_client.close()
-        mcp_manager.close()
-        runner.close()
+            with contextlib.suppress(Exception):
+                mcp_client.close()
+        with contextlib.suppress(Exception):
+            mcp_manager.close()
+        with contextlib.suppress(Exception):
+            runner.close()
         if wt_sandbox is not None:
-            wt_diff = wt_sandbox.diff()
+            wt_diff = ""
+            with contextlib.suppress(ForgeError):
+                wt_diff = wt_sandbox.diff()
             if wt_diff.strip():
                 console.print(
                     Panel(
-                        redact_text(wt_diff[:8000]),
+                        Text(redact_text(wt_diff[:8000])),
                         title="Isolated Worktree Diff (main tree untouched)",
                         border_style="cyan",
                     )
@@ -660,9 +669,10 @@ def run(
                             )
                     except ForgeError as apply_exc:
                         console.print(
-                            f"[bold red]Failed to apply worktree diff:[/bold red] {redact_text(str(apply_exc))}"
+                            f"[bold red]Failed to apply worktree diff:[/bold red] {escape(redact_text(str(apply_exc)))}"
                         )
-            wt_sandbox.cleanup()
+            with contextlib.suppress(Exception):
+                wt_sandbox.cleanup()
 
     _render_verdict(verdict)
     raise typer.Exit(code=VERDICT_EXIT_CODES.get(verdict.status, 2))
@@ -750,8 +760,11 @@ def plan(
     try:
         verdict = runner.run(task, mode=RunMode.ASK, plan_only=True)
     except (ConfigError, PolicyError) as exc:
-        console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
+    except ForgeError as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
+        raise typer.Exit(code=exc.exit_code) from exc
     finally:
         runner.close()
 
@@ -772,29 +785,43 @@ def resume(
         console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
         raise typer.Exit(code=5) from exc
     repo_root = repo.resolve()
+    if not repo_root.is_dir():
+        console.print(f"[bold red]Repo directory not found:[/bold red] {escape(str(repo_root))}")
+        raise typer.Exit(code=5)
     config = _load_or_exit(repo_root=repo_root)
+    forge_dir = resolve_forge_dir(repo_root, config)
+    configure_logging(log_file=forge_dir / "forge.log")
     try:
         docker_sandbox = _resolve_command_sandbox(
             sandbox, repo_root, allow_network=config.allow_network_commands
         )
     except ConfigError as exc:
-        console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
-    runner = AgentRunner(
-        config=config,
-        repo_root=repo_root,
-        callbacks=_make_callbacks(),
-        docker_sandbox=docker_sandbox,
-    )
-    mcp_manager = _mount_configured_mcp(runner, resolve_forge_dir(repo_root, config), repo_root)
+    runner: AgentRunner | None = None
+    mcp_manager: MCPManager | None = None
     try:
+        runner = AgentRunner(
+            config=config,
+            repo_root=repo_root,
+            callbacks=_make_callbacks(),
+            docker_sandbox=docker_sandbox,
+        )
+        mcp_manager = _mount_configured_mcp(runner, forge_dir, repo_root)
         verdict = runner.resume(session_id)
     except (ConfigError, PolicyError) as exc:
-        console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
+    except ForgeError as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
+        raise typer.Exit(code=exc.exit_code) from exc
     finally:
-        mcp_manager.close()
-        runner.close()
+        if mcp_manager is not None:
+            with contextlib.suppress(Exception):
+                mcp_manager.close()
+        if runner is not None:
+            with contextlib.suppress(Exception):
+                runner.close()
 
     _render_verdict(verdict)
     raise typer.Exit(code=VERDICT_EXIT_CODES.get(verdict.status, 2))
@@ -1099,36 +1126,41 @@ def exec_cmd(
 
     use_wt = worktree or sandbox.strip().lower() == "worktree"
     wt_sandbox = WorktreeSandbox(repo_root) if use_wt else None
-    run_repo = wt_sandbox.create() if wt_sandbox is not None else repo_root
+    run_repo = repo_root
+    runner: AgentRunner | None = None
+    mcp_manager: MCPManager | None = None
     try:
+        if wt_sandbox is not None:
+            run_repo = wt_sandbox.create()
         docker_sandbox = _resolve_command_sandbox(
             sandbox, run_repo, allow_network=config.allow_network_commands
         )
-    except ConfigError as exc:
-        if wt_sandbox is not None:
-            wt_sandbox.cleanup()
-        typer.echo(redact_text(str(exc)), err=True)
-        raise typer.Exit(code=5) from exc
-
-    runner = AgentRunner(
-        config=config,
-        repo_root=run_repo,
-        approvals=ApprovalManager(interactive=False),
-        callbacks=callbacks,
-        explicit_approve_ask=approve_ask,
-        docker_sandbox=docker_sandbox,
-    )
-    mcp_manager = _mount_configured_mcp(runner, forge_dir, run_repo, quiet=as_json or quiet)
-    try:
+        runner = AgentRunner(
+            config=config,
+            repo_root=run_repo,
+            approvals=ApprovalManager(interactive=False),
+            callbacks=callbacks,
+            explicit_approve_ask=approve_ask,
+            docker_sandbox=docker_sandbox,
+        )
+        mcp_manager = _mount_configured_mcp(runner, forge_dir, run_repo, quiet=as_json or quiet)
         verdict = runner.run(task, mode=config.forge_mode, verify_command=verify)
     except (ConfigError, PolicyError) as exc:
         typer.echo(redact_text(str(exc)), err=True)
         raise typer.Exit(code=5) from exc
+    except ForgeError as exc:
+        typer.echo(redact_text(str(exc)), err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
     finally:
-        mcp_manager.close()
-        runner.close()
+        if mcp_manager is not None:
+            with contextlib.suppress(Exception):
+                mcp_manager.close()
+        if runner is not None:
+            with contextlib.suppress(Exception):
+                runner.close()
         if wt_sandbox is not None:
-            wt_sandbox.cleanup()
+            with contextlib.suppress(Exception):
+                wt_sandbox.cleanup()
 
     exit_code = VERDICT_EXIT_CODES.get(verdict.status, 2)
     if as_json:
@@ -1163,7 +1195,8 @@ def mcp_list(
         raise typer.Exit(code=5) from exc
 
     if as_json:
-        typer.echo(json.dumps({"servers": [s.model_dump() for s in servers]}, indent=2))
+        safe_servers = [redact_obj(s.model_dump()) for s in servers]
+        typer.echo(json.dumps({"servers": safe_servers}, indent=2))
         return
     if not servers:
         console.print(f"[dim]No MCP servers configured at {mcp_path}[/dim]")
@@ -1357,22 +1390,26 @@ def mcp_login(
     repo_root = repo.resolve()
     config = _load_or_exit(repo_root=repo_root)
     pkce = generate_pkce_pair()
-    auth_url, expected_state = build_authorization_url(
-        authorize_endpoint=authorize_url,
-        client_id=client_id,
-        redirect_uri=redirect_uri,
-        scope=scope,
-        pkce=pkce,
-    )
-    console.print(f"[cyan]OAuth authorization URL:[/cyan]\n{auth_url}")
+    try:
+        auth_url, expected_state = build_authorization_url(
+            authorize_endpoint=authorize_url,
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            scope=scope,
+            pkce=pkce,
+        )
+    except ConfigError as exc:
+        console.print(f"[bold red]OAuth login failed:[/bold red] {escape(redact_text(str(exc)))}")
+        raise typer.Exit(code=5) from exc
+    console.print(f"[cyan]OAuth authorization URL:[/cyan]\n{escape(auth_url)}")
     if not no_browser and code is None:
         webbrowser.open(auth_url)
 
     raw_response = code if code is not None else typer.prompt("Paste code or callback URL")
+    is_callback_url = raw_response.strip().startswith(("http://", "https://"))
     try:
         auth_code, returned_state = extract_code_and_state(raw_response)
-        if returned_state is not None and returned_state != expected_state:
-            raise ConfigError("OAuth state mismatch; possible CSRF. Login aborted.")
+        verify_oauth_state(expected_state, returned_state, required=is_callback_url)
         token_data = exchange_authorization_code(
             token_endpoint=token_url,
             client_id=client_id,
@@ -1381,7 +1418,7 @@ def mcp_login(
             code_verifier=pkce.verifier,
         )
     except ConfigError as exc:
-        console.print(f"[bold red]OAuth login failed:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]OAuth login failed:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
 
     token_path = resolve_forge_dir(repo_root, config) / "mcp_tokens.json"
@@ -1625,7 +1662,7 @@ def export_cmd(
 
     trace_path = forge_dir / "traces" / f"{session_id}.jsonl"
     raw_events = TraceWriter.read_events(trace_path, tail=500)
-    redacted_events = json.loads(redact_text(json.dumps(raw_events, ensure_ascii=False)))
+    redacted_events = redact_obj(raw_events)
 
     bundle: dict[str, Any] = {
         "schema_version": "1.0",

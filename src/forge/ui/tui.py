@@ -209,7 +209,13 @@ def _show_sessions(console: Console, config: ForgeConfig, repo_root: Path) -> No
     table.add_column("Updated", style="dim")
     table.add_column("Task")
     for r in rows:
-        table.add_row(r.id, r.status, r.mode, r.updated_at[:19], redact_text(r.task)[:50])
+        table.add_row(
+            escape(r.id),
+            escape(r.status),
+            escape(r.mode),
+            escape(r.updated_at[:19]),
+            escape(redact_text(r.task)[:50]),
+        )
     console.print(table)
 
 

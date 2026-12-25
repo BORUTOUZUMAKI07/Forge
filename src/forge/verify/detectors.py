@@ -60,30 +60,30 @@ def _detect_python(repo_root: Path) -> list[DetectedCheck]:
         or (repo_root / "tox.ini").is_file()
         or (repo_root / "requirements.txt").is_file()
     )
-    has_py_files = (
-        any(repo_root.glob("*.py")) or (repo_root / "src").is_dir() or _has_python_tests(repo_root)
-    )
+    has_py_tests = _has_python_tests(repo_root)
+    has_py_files = any(repo_root.glob("*.py")) or (repo_root / "src").is_dir() or has_py_tests
     # Avoid classifying C/C++/Rust/Go/etc. repos as Python just because a helper
     # Python script lives inside tests/.
-    if not has_manifest and (
-        _has_competing_non_python_manifest(repo_root) or not _has_python_tests(repo_root)
-    ):
+    if not has_manifest and (_has_competing_non_python_manifest(repo_root) or not has_py_tests):
         return checks
     if not has_py_files and not pyproject.is_file():
         return checks
 
+    from forge.tools.shell import build_sanitized_env
+
+    repo_path_env = build_sanitized_env(cwd=repo_root).get("PATH")
     use_uv = bool((repo_root / "uv.lock").is_file() and shutil.which("uv"))
     prefix = "uv run " if use_uv else ""
 
     if ("[tool.ruff" in pyproject_text or (repo_root / "ruff.toml").is_file()) and (
-        use_uv or shutil.which("ruff")
+        use_uv or shutil.which("ruff", path=repo_path_env)
     ):
         checks.append(
             DetectedCheck(command=f"{prefix}ruff check .", kind="lint", source="pyproject.toml")
         )
 
     if ("[tool.mypy" in pyproject_text or (repo_root / "mypy.ini").is_file()) and (
-        use_uv or shutil.which("mypy")
+        use_uv or shutil.which("mypy", path=repo_path_env)
     ):
         target = "src" if (repo_root / "src").is_dir() else "."
         checks.append(
@@ -92,17 +92,14 @@ def _detect_python(repo_root: Path) -> list[DetectedCheck]:
             )
         )
 
-    if (
-        _has_python_tests(repo_root)
-        or "[tool.pytest" in pyproject_text
-        or (repo_root / "pytest.ini").is_file()
-    ):
+    if has_py_tests or "[tool.pytest" in pyproject_text or (repo_root / "pytest.ini").is_file():
         if use_uv:
             cmd = "uv run pytest -q"
-        elif shutil.which("pytest"):
+        elif shutil.which("pytest", path=repo_path_env):
             cmd = "pytest -q"
         else:
-            cmd = f'"{sys.executable}" -m pytest -q'
+            repo_py = shutil.which("python", path=repo_path_env) or sys.executable
+            cmd = f'"{repo_py}" -m pytest -q'
         checks.append(DetectedCheck(command=cmd, kind="test", source="python-project"))
 
     return checks
@@ -153,11 +150,23 @@ def _detect_rust(repo_root: Path) -> list[DetectedCheck]:
 
 
 def _detect_java_jvm(repo_root: Path) -> list[DetectedCheck]:
+    import os
+
     if (repo_root / "build.gradle").is_file() or (repo_root / "build.gradle.kts").is_file():
-        cmd = "./gradlew test" if (repo_root / "gradlew").is_file() else "gradle test"
+        if os.name == "nt" and (repo_root / "gradlew.bat").is_file():
+            cmd = "gradlew.bat test"
+        elif (repo_root / "gradlew").is_file():
+            cmd = "./gradlew test"
+        else:
+            cmd = "gradle test"
         return [DetectedCheck(command=cmd, kind="test", source="gradle")]
     if (repo_root / "pom.xml").is_file():
-        cmd = "./mvnw test" if (repo_root / "mvnw").is_file() else "mvn test"
+        if os.name == "nt" and (repo_root / "mvnw.cmd").is_file():
+            cmd = "mvnw.cmd test"
+        elif (repo_root / "mvnw").is_file():
+            cmd = "./mvnw test"
+        else:
+            cmd = "mvn test"
         return [DetectedCheck(command=cmd, kind="test", source="pom.xml")]
     return []
 
@@ -186,7 +195,14 @@ def _detect_php(repo_root: Path) -> list[DetectedCheck]:
     if not composer.is_file():
         return []
     if (repo_root / "phpunit.xml").is_file() or (repo_root / "phpunit.xml.dist").is_file():
-        return [DetectedCheck(command="vendor/bin/phpunit", kind="test", source="composer.json")]
+        import os
+
+        cmd = (
+            r"vendor\bin\phpunit.bat"
+            if os.name == "nt" and (repo_root / "vendor" / "bin" / "phpunit.bat").is_file()
+            else "vendor/bin/phpunit"
+        )
+        return [DetectedCheck(command=cmd, kind="test", source="composer.json")]
     try:
         data = json.loads(composer.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError):

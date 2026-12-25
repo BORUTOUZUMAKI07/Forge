@@ -15,18 +15,22 @@ from forge.tools.shell import build_sanitized_env, run_subprocess_command
 from forge.types import CommandClass, RunMode, VerdictStatus, VerificationCheck, VerificationResult
 from forge.verify.detectors import DetectedCheck, detect_verification_commands
 
-_SHELL_BUILTINS = frozenset({"cd", "echo", "exit", "true", "false", "set", "dir", "type"})
+_POSIX_BUILTINS = frozenset({"cd", "echo", "exit", "true", "false", "set", "type"})
+_WINDOWS_BUILTINS = frozenset({"cd", "echo", "exit", "set", "dir", "type"})
+_SHELL_BUILTINS = _WINDOWS_BUILTINS if os.name == "nt" else _POSIX_BUILTINS
 
 _VERIFY_COMMAND_RE = re.compile(
     r"(?:^|(?:&&|\|\||[;|]))\s*"
     r"(?:(?:[A-Za-z_]\w*=\S+\s+)*)"
-    r"(?:(?:\S*[/\\])?(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+-m\s+|uv\s+run(?:\s+--[^\s]+)*\s+|poetry\s+run\s+)?"
-    r"(?:pytest|mypy|ruff|pyright|flake8|black\s+--check|tox|nox|jest|vitest|eslint|"
+    r"(?:(?:\S*[/\\])?(?:python(?:3(?:\.\d+)?)?|py|php)(?:\.exe)?\s+(?:-m\s+)?|uv\s+run(?:\s+--[^\s]+)*\s+|poetry\s+run\s+|bundle\s+exec\s+)?"
+    r"(?:pytest|mypy|ruff|pyright|flake8|black\s+--check|tox|nox|jest|vitest|eslint|ctest|"
+    r"rspec|rake\s+test|composer\s+test|swift\s+test|mix\s+test|"
     r"tsc\s+--noEmit|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet)|"
     r"npm\s+(?:test|run\s+(?:test|lint|typecheck|check|build))|"
     r"pnpm\s+(?:test|run)|yarn\s+(?:test|lint)|"
-    r"make\s+(?:test|check|lint|build)|dotnet\s+test|mvn\s+test|gradle\s+(?:test|check)|"
-    r"phpunit|compileall|py_compile|unittest)"
+    r"make\s+(?:test|check|lint|build)|dotnet\s+test|"
+    r"(?:\.[/\\])?(?:mvnw(?:\.cmd)?|mvn)\s+test|(?:\.[/\\])?(?:gradlew(?:\.bat)?|gradle)\s+(?:test|check)|"
+    r"(?:\S*[/\\])?phpunit(?:\.bat)?|compileall|py_compile|unittest)"
     r"(?:$|[\s;&|])",
     re.IGNORECASE,
 )
@@ -68,7 +72,7 @@ def _split_shell_chain(command: str) -> list[str]:
                 buf = []
                 i += 2
                 continue
-            if ch == ";":
+            if ch in {";", "|"}:
                 seg = "".join(buf).strip()
                 if seg:
                     segments.append(seg)
@@ -98,7 +102,13 @@ def _single_executable_exists(
         tokens = stripped.split()
     if not tokens:
         return False
-    first = tokens[0].strip().strip('"').strip("'")
+    # Skip leading env assignments (e.g. `PYTHONPATH=src pytest -q`).
+    idx = 0
+    while idx < len(tokens) and re.match(r"^[A-Za-z_]\w*=", tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
+        return False
+    first = tokens[idx].strip().strip('"').strip("'")
     if not first:
         return False
     if first.lower() in _SHELL_BUILTINS:
@@ -174,10 +184,10 @@ class Verifier:
                 raise PolicyError(
                     f"Verification command blocked by policy: {check.command} ({cmd_reason})"
                 )
-            if mode is not None and (cmd_class == CommandClass.ASK or permissions is not None):
+            if permissions is not None or (mode is not None and cmd_class == CommandClass.ASK):
                 decision = evaluate_command_policy(
                     check.command,
-                    mode=mode,
+                    mode=mode if mode is not None else RunMode.AUTO,
                     allow_network_commands=allow_network_commands,
                     auto_approve_safe_commands=True,
                     explicit_approve_ask=explicit_approve_ask,

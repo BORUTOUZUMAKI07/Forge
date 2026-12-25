@@ -161,7 +161,18 @@ def serialize_anthropic_messages(
                         "input": parsed_args if isinstance(parsed_args, dict) else {},
                     }
                 )
-            convo.append({"role": "assistant", "content": blocks})
+            if convo and convo[-1].get("role") == "assistant":
+                prev = convo[-1]["content"]
+                if isinstance(prev, list):
+                    prev.extend(blocks)
+                else:
+                    merged_blocks: list[dict[str, Any]] = (
+                        [{"type": "text", "text": str(prev)}] if str(prev) else []
+                    )
+                    merged_blocks.extend(blocks)
+                    convo[-1]["content"] = merged_blocks
+            else:
+                convo.append({"role": "assistant", "content": blocks})
         elif m.role == "tool":
             tool_block = {
                 "type": "tool_result",
@@ -503,6 +514,7 @@ def stream_anthropic_with_tools(
     text_chunks: list[str] = []
     # Maps content_block index -> {"id": str, "name": str, "input_parts": list[str], "initial": Any}
     tool_blocks: dict[int, dict[str, Any]] = {}
+    model_used = model
     raw_id: str | None = None
     prompt_tokens = 0
     completion_tokens = 0
@@ -525,6 +537,8 @@ def stream_anthropic_with_tools(
                     event = json.loads(line[5:].strip())
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(event, dict):
+                    continue
                 etype = event.get("type")
                 if etype == "error":
                     err_info = event.get("error") or {}
@@ -540,6 +554,8 @@ def stream_anthropic_with_tools(
                     msg = event.get("message") or {}
                     if msg.get("id"):
                         raw_id = str(msg["id"])
+                    if msg.get("model"):
+                        model_used = str(msg["model"])
                     usage = msg.get("usage") or {}
                     prompt_tokens = (
                         int(usage.get("input_tokens") or 0)
@@ -627,7 +643,7 @@ def stream_anthropic_with_tools(
     response = ModelResponse(
         text=text,
         provider=provider_name,
-        model=model,
+        model=model_used,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,

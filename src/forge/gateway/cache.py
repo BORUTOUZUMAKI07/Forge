@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import os
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -35,6 +36,8 @@ class ResponseCache:
         self.max_bytes = max(1, int(max_mb * 1024 * 1024))
         self.hits = 0
         self.misses = 0
+        self._lock = threading.Lock()
+        self._writes_since_evict = 0
 
     def _key(
         self,
@@ -102,24 +105,25 @@ class ResponseCache:
             self.cache_dir
             / f"{self._key(provider=provider, model=model, messages=messages, temperature=temperature, max_tokens=max_tokens)}.json"
         )
-        if not path.is_file():
-            self.misses += 1
-            return None
-        try:
-            st = path.stat()
-            if self.ttl_seconds > 0 and (time.time() - st.st_mtime) > self.ttl_seconds:
-                path.unlink(missing_ok=True)
+        with self._lock:
+            if not path.is_file():
                 self.misses += 1
                 return None
-            resp = ModelResponse.model_validate_json(path.read_text(encoding="utf-8"))
-            # Touch mtime for LRU semantics without discarding a valid cached response.
-            with contextlib.suppress(OSError):
-                os.utime(path, None)
-            self.hits += 1
-            return resp
-        except Exception:
-            self.misses += 1
-            return None
+            try:
+                st = path.stat()
+                if self.ttl_seconds > 0 and (time.time() - st.st_mtime) > self.ttl_seconds:
+                    path.unlink(missing_ok=True)
+                    self.misses += 1
+                    return None
+                resp = ModelResponse.model_validate_json(path.read_text(encoding="utf-8"))
+                # Touch mtime for LRU semantics without discarding a valid cached response.
+                with contextlib.suppress(OSError):
+                    os.utime(path, None)
+                self.hits += 1
+                return resp
+            except Exception:
+                self.misses += 1
+                return None
 
     def put(
         self,
@@ -133,10 +137,15 @@ class ResponseCache:
     ) -> None:
         if not self.enabled:
             return
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
         path = (
             self.cache_dir
             / f"{self._key(provider=provider, model=model, messages=messages, temperature=temperature, max_tokens=max_tokens)}.json"
         )
-        atomic_write_text(path, response.model_dump_json())
-        self._evict()
+        with self._lock:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(path, response.model_dump_json())
+            self._writes_since_evict += 1
+            # Evict immediately when approaching limits or every 16 writes (avoids O(N log N) glob/stat per put).
+            if self._writes_since_evict >= 16 or self.max_entries <= 16:
+                self._evict()
+                self._writes_since_evict = 0

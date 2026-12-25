@@ -20,6 +20,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{24,}\b")),
     ("groq-key", re.compile(r"\bgsk_[A-Za-z0-9]{24,}\b")),
     ("openrouter-key", re.compile(r"\bsk-or-v1-[A-Za-z0-9]{32,}\b")),
+    ("gemini-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("github-token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
 )
@@ -36,22 +37,41 @@ _IGNORE_DIRS = {
 
 def _staged_files() -> list[Path]:
     proc = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"],
+        ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACM"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode != 0:
         return []
-    return [Path(line.strip()) for line in proc.stdout.splitlines() if line.strip()]
+    return [Path(entry) for entry in proc.stdout.split("\0") if entry]
+
+
+def _tracked_files(root: Path) -> list[Path]:
+    proc = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    return [root / entry for entry in proc.stdout.split("\0") if entry]
 
 
 def _workspace_files(root: Path) -> list[Path]:
     files: list[Path] = []
-    for path in root.rglob("*"):
+    root_resolved = root.resolve()
+    for path in root_resolved.rglob("*"):
         if not path.is_file():
             continue
-        if any(part in _IGNORE_DIRS for part in path.parts):
+        rel_parts = path.relative_to(root_resolved).parts
+        if any(part in _IGNORE_DIRS for part in rel_parts):
             continue
         if path.name == ".env" or (
             path.name.startswith(".env.")
@@ -100,6 +120,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         targets = _workspace_files(args.root)
         findings = scan_paths(targets, check_filenames=False)
+        tracked = _tracked_files(args.root)
+        for tpath in tracked:
+            norm = (
+                tpath.relative_to(args.root).as_posix()
+                if tpath.is_relative_to(args.root)
+                else str(tpath).replace("\\", "/")
+            )
+            if _BLOCKED_FILENAMES.search(norm):
+                findings.append(f"{norm}: tracked sensitive env file")
 
     if findings:
         print("Secret scan FAILED:", file=sys.stderr)

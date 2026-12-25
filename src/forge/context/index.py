@@ -380,9 +380,8 @@ class CodeIndex:
         if prev_version != _INDEX_SCHEMA_VERSION:
             self._conn.execute("DROP TABLE IF EXISTS fts_chunks")
             # Clear tracked files so sync() rebuilds external-content FTS rows cleanly.
-            if prev_version:
-                for tbl in ("symbols", "imports", "edges", "refs", "chunks", "files"):
-                    self._conn.execute(f"DELETE FROM {tbl}")  # nosec B608
+            for tbl in ("symbols", "imports", "edges", "refs", "chunks", "files"):
+                self._conn.execute(f"DELETE FROM {tbl}")  # nosec B608
         self._fts_enabled = self._init_fts()
         self._conn.execute(
             "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('schema_version', ?)",
@@ -483,9 +482,10 @@ class CodeIndex:
         removed = 0
 
         with self._conn:
-            for stale in sorted(set(existing) - set(on_disk)):
-                self._delete_path(stale)
-                removed += 1
+            if not truncated:
+                for stale in sorted(set(existing) - set(on_disk)):
+                    self._delete_path(stale)
+                    removed += 1
 
             for rel, full in sorted(on_disk.items()):
                 try:
@@ -493,6 +493,9 @@ class CodeIndex:
                 except OSError:
                     continue
                 if st.st_size > self.max_file_bytes:
+                    if rel in existing:
+                        self._delete_path(rel)
+                        removed += 1
                     skipped += 1
                     continue
                 prev = existing.get(rel)
@@ -504,6 +507,9 @@ class CodeIndex:
                 except OSError:
                     continue
                 if b"\x00" in raw[:4096]:
+                    if rel in existing:
+                        self._delete_path(rel)
+                        removed += 1
                     skipped += 1
                     continue
                 digest = hashlib.sha256(raw).hexdigest()
@@ -515,7 +521,9 @@ class CodeIndex:
                     skipped += 1
                     continue
 
-                text = raw.decode("utf-8", errors="replace")
+                text = raw.decode(
+                    "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8", errors="replace"
+                )
                 # Only delete existing rows when updating a previously indexed file.
                 # On cold sync (prev is None), calling DELETE on FTS5 virtual tables
                 # triggers an O(N) full-table scan per file (O(N^2) overall).
@@ -620,18 +628,19 @@ class CodeIndex:
         needle = name.strip()
         if not needle:
             return []
+        escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         rows = self._conn.execute(
             """
             SELECT path, name, qualname, kind, line, end_line, signature, docstring
             FROM symbols
-            WHERE name = ? OR qualname = ? OR name LIKE ?
+            WHERE name = ? OR qualname = ? OR name LIKE ? ESCAPE '\\'
             ORDER BY
                 CASE WHEN qualname = ? THEN 0 WHEN name = ? THEN 1 ELSE 2 END,
                 path ASC,
                 line ASC
             LIMIT ?
             """,
-            (needle, needle, f"%{needle}%", needle, needle, max(1, min(limit, 100))),
+            (needle, needle, f"%{escaped}%", needle, needle, max(1, min(limit, 100))),
         ).fetchall()
         return [
             {
@@ -679,15 +688,16 @@ class CodeIndex:
         needle = name.strip()
         if not needle:
             return []
+        escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         rows = self._conn.execute(
             """
             SELECT path, caller, callee, line
             FROM edges
-            WHERE callee = ? OR callee LIKE ?
+            WHERE callee = ? OR callee LIKE ? ESCAPE '\\'
             ORDER BY path ASC, line ASC
             LIMIT ?
             """,
-            (needle, f"%.{needle}", max(1, min(limit, 200))),
+            (needle, f"%.{escaped}", max(1, min(limit, 200))),
         ).fetchall()
         return [
             {
@@ -767,15 +777,10 @@ class CodeIndex:
         return [item for _, item in scored[:capped]]
 
     def summary_for_keywords(self, keywords: list[str], *, limit: int = 10) -> str:
-        """Render a concise context snippet of top matching definitions and callers."""
+        """Render a concise context snippet combining top semantic hits and defs/callers."""
         if not keywords:
             return ""
-        query = " ".join(keywords[:8])
-        hits = self.semantic_search(query, limit=limit)
-        lines: list[str] = []
-        for h in hits:
-            snippet = str(h.get("snippet", "")).replace("\n", " ")[:120]
-            lines.append(f"{h['path']} ({h['symbol']}): {snippet}")
+        def_lines: list[str] = []
         for kw in keywords[:3]:
             defs = self.find_definition(kw, limit=2)
             for d in defs:
@@ -785,8 +790,17 @@ class CodeIndex:
                     if callers
                     else "none"
                 )
-                lines.append(
+                def_lines.append(
                     f"def {d['qualname']} @ {d['path']}:{d['line']} | callers: {caller_str}"
                 )
+        def_cap = min(len(def_lines), max(2, limit // 2)) if def_lines else 0
+        hit_cap = max(1, limit - def_cap)
+        query = " ".join(keywords[:8])
+        hits = self.semantic_search(query, limit=hit_cap)
+        lines: list[str] = []
+        for h in hits:
+            snippet = str(h.get("snippet", "")).replace("\n", " ")[:120]
+            lines.append(f"{h['path']} ({h['symbol']}): {snippet}")
+        lines.extend(def_lines[:def_cap])
         deduped = list(dict.fromkeys(lines))
         return "\n".join(deduped[:limit])

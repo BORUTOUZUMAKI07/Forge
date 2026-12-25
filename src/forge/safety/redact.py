@@ -10,36 +10,51 @@ REDACTED = "[REDACTED]"
 
 # Compiled regex patterns for common secret formats.
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Private key blocks
+    # Private key blocks (bounded/non-quadratic; also catches truncated unclosed keys)
     re.compile(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:(?:(?!-----BEGIN ).)*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|.*)",
         re.DOTALL,
     ),
-    # Authorization headers / Bearer tokens
-    re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?bearer\s+)([A-Za-z0-9._\-+/=]{8,})"),
-    re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?basic\s+)([A-Za-z0-9._\-+/=]{8,})"),
+    # Authorization headers / Bearer / Basic / Token
+    re.compile(
+        r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)([A-Za-z0-9._\-+/=]{8,})"
+    ),
     re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._\-+/=]{16,})"),
+    # Cookie / Set-Cookie full header values
+    re.compile(r"(?im)((?:set-)?cookie\s*:\s*)([^\r\n]{4,})"),
     # Provider-specific token prefixes
     re.compile(r"\b(sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_\-]{16,})\b"),
+    re.compile(r"\b((?:sk|rk)_live_[A-Za-z0-9]{16,})\b"),
+    re.compile(r"\b(whsec_[A-Za-z0-9]{16,})\b"),
     re.compile(r"\b(gsk_[A-Za-z0-9_\-]{16,})\b"),
     re.compile(r"\b(AIza[0-9A-Za-z_\-]{20,})\b"),
     re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,})\b"),
     re.compile(r"\b(github_pat_[A-Za-z0-9_]{20,})\b"),
+    re.compile(r"\b(glpat-[A-Za-z0-9_\-]{16,})\b"),
+    re.compile(r"\b(xox[baprs]-[A-Za-z0-9\-]{16,})\b"),
+    re.compile(r"\b(hf_[A-Za-z0-9]{20,})\b"),
+    re.compile(r"\b(npm_[A-Za-z0-9]{20,})\b"),
+    re.compile(r"\b(pypi-[A-Za-z0-9_\-]{20,})\b"),
     re.compile(r"\b(tvly-[A-Za-z0-9_\-]{16,})\b"),
     re.compile(r"\b(fc-[A-Za-z0-9_\-]{16,})\b"),
     re.compile(r"\b(e2b_[A-Za-z0-9_\-]{16,})\b"),
     re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b"),
-    # Generic key=value / key: value / JSON "key": "value" assignments for sensitive names
+    # JWT tokens
+    re.compile(r"\b(eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})\b"),
+    # Quoted key=value / JSON "key": "value" (captures multi-word passwords/secrets)
     re.compile(
-        r"(?i)([\"']?\b[A-Z0-9_\-]*(?:API[-_]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|SET-COOKIE|COOKIE|SESSION_ID)"
-        r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;\}]{6,})([\"']?)"
+        r"""(?i)(["']?\b[A-Z0-9_\-]*(?:API[-_]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|SESSION_ID)["']?\s*[:=]\s*["'])([^"']{6,})(["'])"""
+    ),
+    # Unquoted key=value assignments for sensitive names
+    re.compile(
+        r"""(?i)(\b[A-Z0-9_\-]*(?:API[-_]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|SESSION_ID)\s*[:=]\s*)([^\s"',;\}]{6,})"""
     ),
     # URL query parameters carrying keys/tokens
     re.compile(
         r"(?i)([?&](?:api_?key|key|token|access_token|refresh_token|id_token|private_token|client_secret|x-amz-signature|secret|signature|password)=)([^&\s\"']{6,})"
     ),
-    # Connection string passwords (scheme://user:password@host and scheme://:password@host)
-    re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s@]*:)([^@/\s]+)(@)"),
+    # Connection string passwords (anchored to prevent O(N^2) backtracking)
+    re.compile(r"(?<![A-Za-z0-9+.\-])([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s@]*:)([^@/\s]+)(@)"),
 )
 
 _SENSITIVE_KEY_SUBSTRINGS = (
@@ -115,7 +130,10 @@ class Redactor:
             key_name
             and is_sensitive_key(key_name)
             and value not in (None, "", b"")
-            and isinstance(value, str | bytes | bytearray)
+            and (
+                isinstance(value, str | bytes | bytearray)
+                or (isinstance(value, int | float) and not isinstance(value, bool))
+            )
         ):
             return REDACTED
         if isinstance(value, str):
@@ -124,11 +142,7 @@ class Redactor:
             return self.redact_text(bytes(value).decode("utf-8", errors="replace"))
         if isinstance(value, Mapping):
             return {
-                str(k): (
-                    v
-                    if isinstance(v, int | float | bool) or v is None
-                    else self.redact_obj(v, key_name=str(k))
-                )
+                self.redact_text(str(k)): self.redact_obj(v, key_name=str(k))
                 for k, v in value.items()
             }
         if isinstance(value, list | tuple):
@@ -158,10 +172,10 @@ def redact_obj(value: Any) -> Any:
 
 def redact_for_path(path: str, content: str) -> str:
     """Apply aggressive value masking when content comes from an env/secret-like file."""
-    from forge.safety.path_policy import is_sensitive_read_path
+    from forge.safety.path_policy import _clean_segment, is_sensitive_read_path
 
     if is_sensitive_read_path(path):
-        low_name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        low_name = _clean_segment(path.replace("\\", "/").rsplit("/", 1)[-1])
         is_dotenv = low_name == ".env" or low_name.startswith(".env.")
         if not is_dotenv:
             return redact_text(content)

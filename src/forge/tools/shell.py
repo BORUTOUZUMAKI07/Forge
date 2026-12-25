@@ -173,12 +173,23 @@ def _can_run_without_shell(command: str, env: dict[str, str]) -> list[str] | Non
         return None
     if any(meta in stripped for meta in _SHELL_META_CHARS):
         return None
+    if os.name == "nt" and ('\\"' in stripped or "\\'" in stripped):
+        return None
     try:
         raw_argv = shlex.split(stripped, posix=(os.name != "nt"))
     except ValueError:
         return None
     if not raw_argv:
         return None
+    if os.name == "nt":
+        # Reject tokens with embedded quotes (e.g. --flag="a b") that shlex(posix=False) splits incorrectly.
+        for tok in raw_argv:
+            inner = _strip_outer_quotes(tok)
+            if '"' in inner or (
+                (tok.startswith('"') and not tok.endswith('"'))
+                or (tok.endswith('"') and not tok.startswith('"'))
+            ):
+                return None
     argv = [_strip_outer_quotes(tok) for tok in raw_argv] if os.name == "nt" else raw_argv
     head = argv[0].lower() if os.name == "nt" else argv[0]
     builtins = _WINDOWS_BUILTINS if os.name == "nt" else _POSIX_BUILTINS
@@ -285,11 +296,16 @@ def _exec_safe_pipeline(
                 prev_stdout = None if is_last else proc.stdout
 
             deadline = time.monotonic() + max(0.0, timeout_seconds)
-            stderr_parts: list[list[str]] = [[] for _ in procs]
-            stdout_parts: list[str] = []
+            max_buf = 200_000
+            stderr_bufs: list[list[str]] = [[] for _ in procs]
+            stderr_lens: list[int] = [0 for _ in procs]
+            stdout_buf: list[str] = []
+            stdout_len = 0
+            buf_lock = threading.Lock()
             readers: list[threading.Thread] = []
 
-            def _drain(stream: Any, bucket: list[str]) -> None:
+            def _drain(stream: Any, bucket: list[str], len_box: list[int] | None) -> None:
+                nonlocal stdout_len
                 if stream is None:
                     return
                 with contextlib.suppress(OSError, ValueError):
@@ -297,21 +313,31 @@ def _exec_safe_pipeline(
                         chunk = stream.read(8192)
                         if not chunk:
                             break
-                        bucket.append(chunk)
+                        with buf_lock:
+                            bucket.append(chunk)
+                            if len_box is not None:
+                                len_box[0] += len(chunk)
+                                while len_box[0] > max_buf and len(bucket) > 1:
+                                    len_box[0] -= len(bucket.pop(0))
+                            else:
+                                stdout_len += len(chunk)
+                                while stdout_len > max_buf and len(bucket) > 1:
+                                    stdout_len -= len(bucket.pop(0))
 
             for idx, p in enumerate(procs):
                 t_err = threading.Thread(
-                    target=_drain, args=(p.stderr, stderr_parts[idx]), daemon=True
+                    target=_drain, args=(p.stderr, stderr_bufs[idx], [0]), daemon=True
                 )
                 t_err.start()
                 readers.append(t_err)
                 if idx == len(procs) - 1:
                     t_out = threading.Thread(
-                        target=_drain, args=(p.stdout, stdout_parts), daemon=True
+                        target=_drain, args=(p.stdout, stdout_buf, None), daemon=True
                     )
                     t_out.start()
                     readers.append(t_out)
 
+            timeout_note = ""
             for idx in range(len(procs) - 1, -1, -1):
                 p = procs[idx]
                 remaining = max(0.01, deadline - time.monotonic())
@@ -321,16 +347,22 @@ def _exec_safe_pipeline(
                     timed_out = True
                     job.terminate()
                     for kp in procs:
-                        _kill_process_tree(kp.pid)
-                        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                            kp.kill()
-                    stderr_parts[idx].append(f"\nPipeline timed out after {timeout_seconds}s.")
+                        if kp.poll() is None:
+                            _kill_process_tree(kp.pid)
+                            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                                kp.kill()
+                                kp.wait(timeout=2.0)
+                    timeout_note = f"\nPipeline timed out after {timeout_seconds}s."
                     break
 
+            all_joined = True
             for t in readers:
-                t.join(timeout=max(0.05, min(2.0, deadline - time.monotonic())))
-            raw_out = "".join(stdout_parts)
-            stderr_text = "".join("".join(parts) for parts in stderr_parts)
+                t.join(timeout=1.0)
+                if t.is_alive():
+                    all_joined = False
+            with buf_lock:
+                raw_out = "".join(stdout_buf)
+                stderr_text = "".join("".join(parts) for parts in stderr_bufs) + timeout_note
             exit_code = (
                 -1
                 if timed_out
@@ -344,10 +376,16 @@ def _exec_safe_pipeline(
                         _kill_process_tree(p.pid)
                     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                         p.wait(timeout=2.0)
-                for pipe in (p.stdout, p.stderr, p.stdin):
-                    if pipe is not None:
-                        with contextlib.suppress(OSError):
-                            pipe.close()
+                # Only close pipes when reader threads have exited; otherwise closing a
+                # BufferedReader blocked in read() can deadlock on Python's internal lock.
+                if "all_joined" not in locals() or all_joined:
+                    for pipe in (p.stdout, p.stderr, p.stdin):
+                        if pipe is not None:
+                            with contextlib.suppress(OSError):
+                                pipe.close()
+                elif p.stdin is not None:
+                    with contextlib.suppress(OSError):
+                        p.stdin.close()
 
 
 def _exec_single_popen(
@@ -390,9 +428,21 @@ def _exec_single_popen(
                 raw_out, raw_err = proc.communicate(timeout=5.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
                 raw_out, raw_err = "", ""
             stdout = redact_text(raw_out or "")
             stderr = redact_text((raw_err or "") + f"\nCommand timed out after {timeout_seconds}s.")
+        finally:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    _kill_process_tree(proc.pid)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
         return exit_code, stdout, stderr, timed_out
 
 

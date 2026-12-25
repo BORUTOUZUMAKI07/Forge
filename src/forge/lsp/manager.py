@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from forge.lsp.client import LANGUAGE_IDS, LSPClient
+from forge.lsp.client import LANGUAGE_IDS, LSPClient, _norm_uri
 
 
 class LSPDiagnostic(BaseModel):
@@ -33,7 +33,10 @@ class LSPManager:
     """Lazily manages per-language LSPClient sessions inside a workspace root."""
 
     def __init__(self, repo_root: Path) -> None:
+        import threading
+
         self.repo_root = repo_root.resolve()
+        self._lock = threading.Lock()
         self._clients: dict[str, LSPClient] = {}
         self._clients_by_server: dict[tuple[str, ...], LSPClient] = {}
         self._unavailable_suffixes: set[str] = set()
@@ -41,53 +44,90 @@ class LSPManager:
         self._doc_versions: dict[str, int] = {}
         self._open_paths: dict[str, tuple[LSPClient, Path]] = {}
 
+    @staticmethod
+    def _is_alive(client: LSPClient) -> bool:
+        if getattr(client, "_closed", False):
+            return False
+        proc = getattr(client, "_proc", None)
+        return proc is None or proc.poll() is None
+
+    def _evict_client(self, dead: LSPClient) -> None:
+        with self._lock:
+            for k in [k for k, v in self._clients.items() if v is dead]:
+                self._clients.pop(k, None)
+            for sk in [sk for sk, v in self._clients_by_server.items() if v is dead]:
+                self._clients_by_server.pop(sk, None)
+            for uri in [u for u, (c, _) in self._open_paths.items() if c is dead]:
+                self._open_paths.pop(uri, None)
+                self._doc_versions.pop(uri, None)
+        with contextlib.suppress(Exception):
+            dead.close()
+
     def _sync_document(self, client: LSPClient, full: Path, lang_id: str, text: str) -> None:
-        uri = full.as_uri()
+        uri = _norm_uri(full.as_uri())
         if uri not in self._doc_versions:
+            client.did_open(full, lang_id, text)
             self._doc_versions[uri] = 1
             self._open_paths[uri] = (client, full)
-            client.did_open(full, lang_id, text)
         else:
             next_ver = self._doc_versions[uri] + 1
-            self._doc_versions[uri] = next_ver
             client.did_change(full, next_ver, text)
+            self._doc_versions[uri] = next_ver
 
     def _get_or_start(self, suffix: str) -> LSPClient | None:
         key = suffix.lower()
-        if key in self._clients:
-            return self._clients[key]
-        if key in self._unavailable_suffixes:
-            return None
+        with self._lock:
+            cached = self._clients.get(key)
+        if cached is not None:
+            if self._is_alive(cached):
+                return cached
+            self._evict_client(cached)
+        with self._lock:
+            if key in self._unavailable_suffixes:
+                return None
         cmd = LSPClient.detect_server_for_suffix(key, repo_root=self.repo_root)
         if cmd is None:
-            self._unavailable_suffixes.add(key)
+            with self._lock:
+                self._unavailable_suffixes.add(key)
             return None
         cmd_key = tuple(cmd)
-        if cmd_key in self._failed_cmds:
-            self._unavailable_suffixes.add(key)
-            return None
-        # Share one LSPClient process across suffixes served by the same binary
-        # (e.g. .ts/.tsx/.js/.jsx -> typescript-language-server, .c/.h/.cpp -> clangd).
-        existing = self._clients_by_server.get(cmd_key)
+        with self._lock:
+            if cmd_key in self._failed_cmds:
+                self._unavailable_suffixes.add(key)
+                return None
+            existing = self._clients_by_server.get(cmd_key)
         if existing is not None:
-            self._clients[key] = existing
-            return existing
+            if self._is_alive(existing):
+                with self._lock:
+                    self._clients[key] = existing
+                return existing
+            self._evict_client(existing)
         client = LSPClient(cmd, root_path=self.repo_root)
         try:
             client.start()
         except Exception:
             client.close()
-            self._failed_cmds.add(cmd_key)
-            self._unavailable_suffixes.add(key)
+            with self._lock:
+                self._failed_cmds.add(cmd_key)
+                self._unavailable_suffixes.add(key)
             return None
-        self._clients_by_server[cmd_key] = client
-        self._clients[key] = client
+        with self._lock:
+            self._clients_by_server[cmd_key] = client
+            self._clients[key] = client
         return client
+
+    def _safe_file(self, rel_path: str) -> Path | None:
+        full = (self.repo_root / rel_path).resolve()
+        try:
+            full.relative_to(self.repo_root)
+        except ValueError:
+            return None
+        return full if full.is_file() else None
 
     def get_diagnostics(self, rel_path: str, *, wait_seconds: float = 5.0) -> LSPDiagnosticsReport:
         """Return live LSP diagnostics when available, else explicit AST degraded fallback."""
-        full = (self.repo_root / rel_path).resolve()
-        if not full.is_file():
+        full = self._safe_file(rel_path)
+        if full is None:
             return LSPDiagnosticsReport(engine="unavailable")
         suffix = full.suffix.lower()
         client = self._get_or_start(suffix)
@@ -132,7 +172,7 @@ class LSPManager:
             else:
                 with contextlib.suppress(Exception):
                     client.document_symbols(full)
-                raw_diags = client.diagnostics.get(uri, [])
+                raw_diags = client.diagnostics.get(_norm_uri(uri), [])
         except Exception:
             return LSPDiagnosticsReport(engine="unavailable", server=client.command[0])
 
@@ -154,8 +194,8 @@ class LSPManager:
 
     def get_symbols(self, rel_path: str) -> dict[str, Any]:
         """Return symbols via live LSP if running/available, else AST fallback labeled degraded."""
-        full = (self.repo_root / rel_path).resolve()
-        if not full.is_file():
+        full = self._safe_file(rel_path)
+        if full is None:
             return {"engine": "unavailable", "path": rel_path, "symbols": []}
         suffix = full.suffix.lower()
         client = self._get_or_start(suffix)

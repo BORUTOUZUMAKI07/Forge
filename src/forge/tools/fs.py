@@ -193,23 +193,27 @@ class WriteFileTool(Tool):
                 error=f"File already exists: {raw_path}. Use apply_patch or pass overwrite=true.",
             )
 
+        from forge.store.lock import atomic_write_bytes
+
         resolved.parent.mkdir(parents=True, exist_ok=True)
-        # Preserve existing CRLF style and UTF-8 BOM when overwriting an existing file.
+        # Preserve existing CRLF style and UTF-8 BOM when overwriting (sniff first 64 KiB).
         if existed and resolved.is_file():
             try:
-                existing_raw = resolved.read_bytes()
-                if b"\r\n" in existing_raw and "\r\n" not in content:
+                with resolved.open("rb") as fh:
+                    existing_head = fh.read(65_536)
+                if b"\r\n" in existing_head and "\r\n" not in content:
                     content = content.replace("\n", "\r\n")
-                if existing_raw.startswith(b"\xef\xbb\xbf") and not content.startswith("\ufeff"):
+                if existing_head.startswith(b"\xef\xbb\xbf") and not content.startswith("\ufeff"):
                     content = "\ufeff" + content
             except OSError:
                 pass
-        resolved.write_bytes(content.encode("utf-8"))
+        encoded = content.encode("utf-8")
+        atomic_write_bytes(resolved, encoded)
         return ToolResult(
             ok=True,
             data={
                 "path": rel,
-                "bytes_written": len(content.encode("utf-8")),
+                "bytes_written": len(encoded),
                 "overwritten": existed,
             },
         )

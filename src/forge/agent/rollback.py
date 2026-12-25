@@ -82,6 +82,11 @@ class RollbackManager:
     def tracked_files(self) -> list[str]:
         return sorted(self._backups.keys())
 
+    def _key(self, rel: str) -> str:
+        import os
+
+        return os.path.normcase(rel) if os.name == "nt" else rel
+
     def snapshot_file(self, raw_path: str | Path) -> None:
         """Stream-copy original file to temp backup storage once before first write/delete."""
         try:
@@ -89,14 +94,19 @@ class RollbackManager:
             rel = self._jail.relative(resolved)
         except (WorkspaceEscapeError, OSError):
             return
-        if rel in self._backups:
+        norm_key = self._key(rel)
+        if any(self._key(existing) == norm_key for existing in self._backups):
             return
         if resolved.is_file():
             backup_dir = self._ensure_temp_dir()
             dest = backup_dir / f"{len(self._backups):04d}.bak"
-            with contextlib.suppress(OSError):
+            try:
                 shutil.copy2(resolved, dest)
                 self._backups[rel] = dest
+            except OSError as exc:
+                from forge.logging import get_logger
+
+                get_logger("rollback").warning("Failed to snapshot %s: %s", rel, exc)
         else:
             self._backups[rel] = None
 
@@ -127,8 +137,9 @@ class RollbackManager:
             except (WorkspaceEscapeError, OSError):
                 continue
         if self._clean_untracked:
+            backup_keys = {self._key(k) for k in self._backups}
             for rel_path in sorted(self._untracked_shell_files):
-                if rel_path in self._backups:
+                if self._key(rel_path) in backup_keys:
                     continue
                 try:
                     resolved = self._jail.resolve(rel_path, must_exist=False)

@@ -13,26 +13,29 @@ from forge.errors import ForgeError
 from forge.safety.path_policy import is_protected_write_path
 
 
-def _extract_diff_paths(raw_diff: bytes) -> list[str]:
-    """Extract target file paths from unified git diff headers."""
-    paths: list[str] = []
-    text = raw_diff.decode("utf-8", errors="replace")
-    for line in text.splitlines():
-        if line.startswith("+++ "):
-            target = line[4:].strip().strip('"')
-            if target == "/dev/null":
-                continue
-            if target.startswith("b/"):
-                target = target[2:]
-            paths.append(target)
-        elif line.startswith("--- "):
-            target = line[4:].strip().strip('"')
-            if target == "/dev/null":
-                continue
-            if target.startswith("a/"):
-                target = target[2:]
-            paths.append(target)
-    return list(dict.fromkeys(paths))
+def _parse_raw_diff_entries(raw_z: bytes) -> list[tuple[str, str, str, list[str]]]:
+    """Parse `git diff --raw -z --no-abbrev` output into `(old_mode, new_mode, status, paths)`."""
+    tokens = [t.decode("utf-8", errors="replace") for t in raw_z.split(b"\0") if t]
+    entries: list[tuple[str, str, str, list[str]]] = []
+    i = 0
+    while i < len(tokens):
+        meta = tokens[i]
+        i += 1
+        if not meta.startswith(":"):
+            continue
+        parts = meta[1:].split()
+        if len(parts) < 5:
+            continue
+        old_mode, new_mode, status = parts[0], parts[1], parts[4]
+        paths: list[str] = []
+        if status.startswith(("R", "C")) and i + 1 < len(tokens):
+            paths.extend([tokens[i], tokens[i + 1]])
+            i += 2
+        elif i < len(tokens):
+            paths.append(tokens[i])
+            i += 1
+        entries.append((old_mode, new_mode, status, paths))
+    return entries
 
 
 class WorktreeSandbox:
@@ -46,6 +49,7 @@ class WorktreeSandbox:
             )
         self.repo_root = repo_root.resolve()
         self.ref = cleaned_ref
+        self._base_commit: str = "HEAD"
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self.worktree_path: Path | None = None
 
@@ -71,6 +75,8 @@ class WorktreeSandbox:
 
     def create(self) -> Path:
         """Create and return the isolated worktree directory."""
+        if self.worktree_path is not None:
+            return self.worktree_path
         if not (self.repo_root / ".git").exists():
             raise ForgeError(
                 f"Cannot create worktree sandbox: {self.repo_root} is not a git repository.",
@@ -86,6 +92,8 @@ class WorktreeSandbox:
                 f"Failed to create git worktree: {proc.stderr.strip() or proc.stdout.strip()}"
             )
         self.worktree_path = target
+        rev_proc = self._run_git(["rev-parse", "HEAD"], cwd=self.worktree_path)
+        self._base_commit = rev_proc.stdout.strip() if rev_proc.returncode == 0 else "HEAD"
         return target
 
     def _run_git_bytes(
@@ -106,34 +114,93 @@ class WorktreeSandbox:
         )
 
     def diff(self) -> str:
-        """Return unified diff of all changes made inside the worktree."""
+        """Return unified diff of all changes made inside the worktree against baseline commit."""
         if self.worktree_path is None:
             return ""
-        proc = self._run_git(["diff", "HEAD"], cwd=self.worktree_path)
-        return proc.stdout if proc.returncode == 0 else ""
+        proc = self._run_git(
+            [
+                "-c",
+                "core.quotepath=false",
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                self._base_commit,
+            ],
+            cwd=self.worktree_path,
+        )
+        if proc.returncode != 0:
+            raise ForgeError(f"git diff failed in worktree: {proc.stderr.strip()}")
+        return proc.stdout
 
     def diff_bytes(self) -> bytes:
         """Return raw unified diff bytes preserving exact line endings for `git apply`."""
         if self.worktree_path is None:
             return b""
-        proc = self._run_git_bytes(["diff", "HEAD", "--binary"], cwd=self.worktree_path)
-        return proc.stdout if proc.returncode == 0 else b""
+        proc = self._run_git_bytes(
+            [
+                "-c",
+                "core.quotepath=false",
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "diff",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                self._base_commit,
+            ],
+            cwd=self.worktree_path,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ForgeError(f"git diff failed in worktree: {err}")
+        return proc.stdout
 
     def apply_to_main(self) -> bool:
         """Safely verify and apply the worktree diff back onto repo_root.
 
         Returns True if changes were applied, False if the diff was empty.
-        Raises ForgeError if any target path is protected or `git apply --check` fails.
+        Raises ForgeError if any target path is protected, introduces symlinks,
+        or `git apply --check` fails.
         """
+        if self.worktree_path is None:
+            return False
+        raw_status = self._run_git_bytes(
+            [
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--raw",
+                "-z",
+                "--no-abbrev",
+                "--no-ext-diff",
+                "--no-textconv",
+                self._base_commit,
+            ],
+            cwd=self.worktree_path,
+        )
+        if raw_status.returncode != 0:
+            err = raw_status.stderr.decode("utf-8", errors="replace").strip()
+            raise ForgeError(f"Failed to inspect worktree diff entries: {err}")
+        for old_mode, new_mode, _status, entry_paths in _parse_raw_diff_entries(raw_status.stdout):
+            if new_mode == "120000" or old_mode == "120000":
+                raise ForgeError(
+                    f"Refusing to apply worktree diff containing symlink change: {entry_paths}"
+                )
+            for rel_path in entry_paths:
+                blocked, reason = is_protected_write_path(rel_path)
+                if blocked:
+                    raise ForgeError(
+                        f"Refusing to apply worktree diff to protected path: {rel_path} ({reason})"
+                    )
         raw_diff = self.diff_bytes()
         if not raw_diff.strip():
             return False
-        for rel_path in _extract_diff_paths(raw_diff):
-            blocked, reason = is_protected_write_path(rel_path)
-            if blocked:
-                raise ForgeError(
-                    f"Refusing to apply worktree diff to protected path: {rel_path} ({reason})"
-                )
         patch_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(

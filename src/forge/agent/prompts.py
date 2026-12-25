@@ -128,10 +128,12 @@ def parse_agent_action(
     if not text:
         raise ValueError("Model returned empty response.")
 
-    candidates = _json_candidates(text)
-    sanitized = _escape_raw_controls_in_strings(text)
-    if sanitized != text:
-        candidates.extend(_json_candidates(sanitized))
+    base_candidates = _json_candidates(text)
+    candidates: list[str] = list(base_candidates)
+    for cand in base_candidates:
+        sanitized = _escape_raw_controls_in_strings(cand)
+        if sanitized != cand:
+            candidates.append(sanitized)
 
     last_err: Exception | None = None
     for cand in candidates:

@@ -431,10 +431,11 @@ _DECL_PATTERNS[".cc"] = _DECL_PATTERNS[".cpp"]
 _DECL_PATTERNS[".hpp"] = _DECL_PATTERNS[".cpp"]
 _DECL_PATTERNS[".exs"] = _DECL_PATTERNS[".ex"]
 
+# Avoid double-counting Elixir/Ruby `def ... do` or single-line `def ..., do:`.
 _BLOCK_OPEN_RE = re.compile(
-    r"(?:^|\s)(?:class|module|def|defmodule|defprotocol|defimpl|defp|defmacro|if|unless|case|begin|while|until|for)\b"
-    r"|\bdo(?:\s*\|[^|]*\|)?\s*$"
+    r"(?:^|\s)(?:class|module|def|defmodule|defprotocol|defimpl|defp|defmacro|if|unless|case|begin|while|until|for)\b(?!.*,\s*do:)"
 )
+_BLOCK_DO_ONLY_RE = re.compile(r"\bdo(?:\s*\|[^|]*\|)?\s*$")
 _BLOCK_END_RE = re.compile(r"(?:^|[\s;])end(?:$|[\s;])")
 
 # Tuple shapes matching CodeIndex tables.
@@ -491,11 +492,12 @@ def strip_comments_and_strings(source: str, *, suffix: str = ".ts") -> str:
                 continue
         if ch in quotes:
             quote = ch
+            is_go_raw = ext == ".go" and quote == "`"
             out.append(" ")
             i += 1
             while i < n:
                 cur = source[i]
-                if cur == "\\" and i + 1 < n:
+                if not is_go_raw and cur == "\\" and i + 1 < n:
                     out.append(" ")
                     out.append("\n" if source[i + 1] == "\n" else " ")
                     i += 2
@@ -666,6 +668,8 @@ def extract_polyglot_facts(
         # Track scope depth and close ended scopes with accurate `end_line`.
         if block_end_lang:
             opens = len(_BLOCK_OPEN_RE.findall(stripped_code)) if stripped_code else 0
+            if opens == 0 and stripped_code and _BLOCK_DO_ONLY_RE.search(stripped_code):
+                opens = 1
             closes = len(_BLOCK_END_RE.findall(stripped_code)) if stripped_code else 0
             depth = max(0, depth + opens - closes)
         else:

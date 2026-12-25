@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import socket
+import threading
 from typing import Any
 from urllib.parse import urlparse
 
@@ -12,17 +14,59 @@ import httpx
 
 from forge.errors import ToolError
 from forge.safety.redact import redact_obj, redact_text
-from forge.tools.web_fetch import _is_disallowed_ip
+from forge.tools.web_fetch import _build_pinned_request, _is_disallowed_ip
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+_MAX_SSE_BYTES = 2_000_000
+_MAX_SSE_LINES = 20_000
 
 
-def validate_mcp_url(url: str, *, resolve_dns: bool = False) -> None:
+def _iter_sse_json_payloads(lines: list[str] | Any) -> Any:
+    """Yield decoded JSON objects from SSE lines, properly buffering multi-line `data:` blocks."""
+    data_buf: list[str] = []
+    cur_id: str | None = None
+
+    def _flush() -> tuple[str | None, Any] | None:
+        nonlocal data_buf, cur_id
+        if not data_buf:
+            return None
+        raw = "\n".join(data_buf).strip()
+        evt_id = cur_id
+        data_buf = []
+        cur_id = None
+        if not raw:
+            return None
+        try:
+            return evt_id, json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+
+    for line in lines:
+        if not line:
+            flushed = _flush()
+            if flushed is not None:
+                yield flushed
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("id:"):
+            cur_id = line[3:].strip() or cur_id
+            continue
+        if line.startswith("data:"):
+            data_buf.append(line[5:].lstrip(" "))
+            continue
+    flushed = _flush()
+    if flushed is not None:
+        yield flushed
+
+
+def validate_mcp_url(url: str, *, resolve_dns: bool = False) -> str | None:
     """Validate a remote MCP/OAuth endpoint URL against insecure HTTP and SSRF targets.
 
     - Remote hosts must use `https://`.
     - `http://` is permitted only for explicit loopback hosts (`localhost`, `127.0.0.1`, `::1`).
     - Private, link-local, metadata, and non-global IPs are rejected for non-loopback targets.
+    - When `resolve_dns=True`, returns the first validated public IP for connection pinning.
     """
     cleaned = url.strip()
     parsed = urlparse(cleaned)
@@ -30,16 +74,20 @@ def validate_mcp_url(url: str, *, resolve_dns: bool = False) -> None:
         raise ToolError(f"Invalid MCP HTTP URL scheme: {cleaned!r}")
     if parsed.username or parsed.password:
         raise ToolError("MCP HTTP URL must not contain embedded credentials.")
-    hostname = (parsed.hostname or "").strip().lower()
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise ToolError(f"MCP HTTP URL is missing hostname: {cleaned!r}")
+    try:
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ToolError(f"Invalid port in MCP HTTP URL: {cleaned!r}") from exc
     is_loopback = hostname in _LOOPBACK_HOSTS
     if parsed.scheme == "http" and not is_loopback:
         raise ToolError(
             f"MCP HTTP URL must use https:// for non-loopback host {hostname!r} (got http://)."
         )
     if is_loopback:
-        return
+        return None
     if hostname == "metadata.google.internal" or hostname.endswith(".local"):
         raise ToolError(f"MCP HTTP URL blocks internal/metadata host: {hostname!r}")
     try:
@@ -49,20 +97,23 @@ def validate_mcp_url(url: str, *, resolve_dns: bool = False) -> None:
     if ip_obj is not None:
         if _is_disallowed_ip(str(ip_obj)):
             raise ToolError(f"MCP HTTP URL blocks non-public IP address: {hostname!r}")
-        return
+        return str(ip_obj)
     if not resolve_dns:
-        return
-    port = parsed.port if parsed.port is not None else 443
+        return None
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise ToolError(f"MCP HTTP DNS resolution failed for {hostname!r}: {exc}") from exc
     if not infos:
         raise ToolError(f"MCP HTTP DNS resolution returned no addresses for {hostname!r}.")
+    first_ip = ""
     for info in infos:
         ip_str = str(info[4][0])
         if _is_disallowed_ip(ip_str):
             raise ToolError(f"MCP HTTP URL {hostname!r} resolves to blocked IP address {ip_str!r}.")
+        if not first_ip:
+            first_ip = ip_str
+    return first_ip
 
 
 class MCPHttpClient:
@@ -86,11 +137,16 @@ class MCPHttpClient:
             "Accept": "application/json, text/event-stream",
         }
         if headers:
-            self._headers.update(headers)
+            for hk, hv in headers.items():
+                if hk.lower() == "authorization" and bearer_token and bearer_token.strip():
+                    continue
+                self._headers[hk] = hv
         if bearer_token and bearer_token.strip():
             self._headers["Authorization"] = f"Bearer {bearer_token.strip()}"
         self.timeout_seconds = timeout_seconds
         self._client = client
+        self._owned_client: httpx.Client | None = None
+        self._lock = threading.Lock()
         self._next_id = 1
         self.capabilities: dict[str, Any] = {}
         self.protocol_version = self.PROTOCOL_VERSION
@@ -98,35 +154,64 @@ class MCPHttpClient:
         self.last_event_id: str | None = None
         self._initialized = False
 
+    def _get_client(self) -> httpx.Client:
+        if self._client is not None:
+            return self._client
+        with self._lock:
+            if self._owned_client is None:
+                self._owned_client = httpx.Client(
+                    timeout=self.timeout_seconds,
+                    follow_redirects=False,
+                    trust_env=False,
+                )
+            return self._owned_client
+
+    def _prepare_target(
+        self, base_headers: dict[str, str]
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        if self._client is not None:
+            return self.url, dict(base_headers), {}
+        pinned_ip = validate_mcp_url(self.url, resolve_dns=True)
+        if pinned_ip is None:
+            return self.url, dict(base_headers), {}
+        pinned_url, pin_headers, extensions = _build_pinned_request(self.url, pinned_ip)
+        merged = dict(base_headers)
+        if "Host" in pin_headers:
+            merged["Host"] = pin_headers["Host"]
+        return pinned_url, merged, extensions
+
     def _capture_session(self, resp: httpx.Response) -> None:
         sid = resp.headers.get("mcp-session-id") or resp.headers.get("MCP-Session-Id")
         if sid and sid.strip():
-            self.session_id = sid.strip()
-            self._headers["MCP-Session-Id"] = self.session_id
+            with self._lock:
+                self.session_id = sid.strip()
+                self._headers["MCP-Session-Id"] = self.session_id
 
     def _post(self, payload: dict[str, Any]) -> httpx.Response:
-        if self._client is None:
-            validate_mcp_url(self.url, resolve_dns=True)
-        active_client = (
-            self._client if self._client is not None else httpx.Client(timeout=self.timeout_seconds)
-        )
-        should_close = self._client is None
+        with self._lock:
+            base_headers = dict(self._headers)
+        target_url, req_headers, extensions = self._prepare_target(base_headers)
+        active_client = self._get_client()
         try:
             resp = active_client.post(
-                self.url,
-                headers=self._headers,
+                target_url,
+                headers=req_headers,
                 json=payload,
+                extensions=extensions,
                 timeout=self.timeout_seconds,
+                follow_redirects=False,
             )
             self._capture_session(resp)
             return resp
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        except (
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.NetworkError,
+            httpx.TransportError,
+        ) as exc:
             raise ToolError(
                 f"MCP HTTP request failed for {payload.get('method')}: {redact_text(str(exc))}"
             ) from exc
-        finally:
-            if should_close:
-                active_client.close()
 
     def open_event_stream(
         self,
@@ -136,25 +221,22 @@ class MCPHttpClient:
         max_events: int = 50,
     ) -> list[dict[str, Any]]:
         """Open a resumable GET SSE stream (per MCP streamable HTTP spec) and return parsed events."""
-        headers = {**self._headers, "Accept": "text/event-stream"}
-        resume_id = last_event_id or self.last_event_id
+        with self._lock:
+            headers = {**self._headers, "Accept": "text/event-stream"}
+            resume_id = last_event_id or self.last_event_id
         if resume_id:
             headers["Last-Event-ID"] = resume_id
-        if self._client is None:
-            validate_mcp_url(self.url, resolve_dns=True)
-        active_client = (
-            self._client
-            if self._client is not None
-            else httpx.Client(timeout=timeout_seconds or self.timeout_seconds)
-        )
-        should_close = self._client is None
+        target_url, req_headers, extensions = self._prepare_target(headers)
+        active_client = self._get_client()
         events: list[dict[str, Any]] = []
         try:
             with active_client.stream(
                 "GET",
-                self.url,
-                headers=headers,
+                target_url,
+                headers=req_headers,
+                extensions=extensions,
                 timeout=timeout_seconds or self.timeout_seconds,
+                follow_redirects=False,
             ) as resp:
                 self._capture_session(resp)
                 if resp.status_code == 405:
@@ -164,52 +246,55 @@ class MCPHttpClient:
                     raise ToolError(
                         f"MCP HTTP GET stream {resp.status_code}: {redact_text(resp.text[:200])}"
                     )
-                for line in resp.iter_lines():
-                    if line.startswith("id:"):
-                        self.last_event_id = line[3:].strip() or self.last_event_id
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    raw = line[5:].strip()
-                    if not raw:
-                        continue
-                    try:
-                        parsed = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
+
+                def _bounded_lines() -> Any:
+                    seen_bytes = 0
+                    for idx, line in enumerate(resp.iter_lines(), 1):
+                        seen_bytes += len(line) + 1
+                        if idx > _MAX_SSE_LINES or seen_bytes > _MAX_SSE_BYTES:
+                            break
+                        yield line
+
+                for evt_id, parsed in _iter_sse_json_payloads(_bounded_lines()):
+                    if evt_id:
+                        self.last_event_id = evt_id
                     if isinstance(parsed, dict):
                         events.append(redact_obj(parsed))
                         if len(events) >= max_events:
                             break
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+        except (
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.NetworkError,
+            httpx.TransportError,
+        ) as exc:
             raise ToolError(f"MCP HTTP event stream failed: {redact_text(str(exc))}") from exc
-        finally:
-            if should_close:
-                active_client.close()
         return events
 
     def terminate_session(self) -> bool:
         """Send HTTP DELETE with `MCP-Session-Id` to close the remote session cleanly."""
-        if not self.session_id:
-            return False
-        if self._client is None:
-            validate_mcp_url(self.url, resolve_dns=True)
-        active_client = (
-            self._client if self._client is not None else httpx.Client(timeout=self.timeout_seconds)
-        )
-        should_close = self._client is None
+        with self._lock:
+            if not self.session_id:
+                return False
+            base_headers = dict(self._headers)
         try:
-            resp = active_client.delete(
-                self.url,
-                headers=self._headers,
+            target_url, req_headers, extensions = self._prepare_target(base_headers)
+            resp = self._get_client().delete(
+                target_url,
+                headers=req_headers,
+                extensions=extensions,
                 timeout=self.timeout_seconds,
+                follow_redirects=False,
             )
             return resp.status_code in {200, 202, 204, 404, 405}
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError):
+        except (
+            ToolError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.NetworkError,
+            httpx.TransportError,
+        ):
             return False
-        finally:
-            if should_close:
-                active_client.close()
 
     def reconnect(self) -> dict[str, Any]:
         """Reset transient session state and re-run the MCP `initialize` handshake."""
@@ -225,7 +310,9 @@ class MCPHttpClient:
             raise ToolError(
                 f"MCP HTTP {resp.status_code} for notification {method}: {redact_text(resp.text[:200])}"
             )
-        if resp.content and resp.headers.get("content-type", "").startswith("application/json"):
+        if resp.content and resp.headers.get("content-type", "").lower().startswith(
+            "application/json"
+        ):
             try:
                 parsed = resp.json()
             except ValueError:
@@ -239,16 +326,8 @@ class MCPHttpClient:
         content_type = resp.headers.get("content-type", "").lower()
         payloads: list[Any] = []
         if "text/event-stream" in content_type:
-            for line in resp.text.splitlines():
-                if not line.startswith("data:"):
-                    continue
-                raw = line[5:].strip()
-                if not raw:
-                    continue
-                try:
-                    payloads.append(json.loads(raw))
-                except json.JSONDecodeError:
-                    continue
+            for _, parsed in _iter_sse_json_payloads(resp.text.splitlines()):
+                payloads.append(parsed)
         else:
             try:
                 payloads.append(resp.json())
@@ -256,7 +335,10 @@ class MCPHttpClient:
                 raise ToolError(f"MCP HTTP returned malformed JSON for {method}: {exc}") from exc
 
         for parsed in payloads:
-            if not isinstance(parsed, dict) or parsed.get("id") != req_id:
+            if not isinstance(parsed, dict):
+                continue
+            pid = parsed.get("id")
+            if isinstance(pid, bool) or pid != req_id:
                 continue
             if parsed.get("error") is not None:
                 raise ToolError(f"MCP HTTP error for {method}: {redact_text(str(parsed['error']))}")
@@ -265,8 +347,9 @@ class MCPHttpClient:
         raise ToolError(f"MCP HTTP response for {method} did not include request id {req_id}.")
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        req_id = self._next_id
-        self._next_id += 1
+        with self._lock:
+            req_id = self._next_id
+            self._next_id += 1
         payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
         resp = self._post(payload)
         if resp.status_code >= 400:
@@ -323,7 +406,15 @@ class MCPHttpClient:
         return self.request("prompts/get", {"name": name, "arguments": arguments or {}})
 
     def close(self) -> None:
-        if self.session_id:
-            self.terminate_session()
+        with contextlib.suppress(Exception):
+            if self.session_id:
+                self.terminate_session()
+        with self._lock:
+            owned = self._owned_client
+            self._owned_client = None
+        if owned is not None:
+            with contextlib.suppress(Exception):
+                owned.close()
         if self._client is not None:
-            self._client.close()
+            with contextlib.suppress(Exception):
+                self._client.close()

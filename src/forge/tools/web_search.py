@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import html
-import re
+from html.parser import HTMLParser
 from typing import Any
 
 import httpx
@@ -13,7 +13,7 @@ from forge.types import ToolResult
 
 
 def _search_tavily(query: str, api_key: str, max_results: int) -> list[dict[str, str]]:
-    with httpx.Client(timeout=15.0) as client:
+    with httpx.Client(timeout=15.0, trust_env=False) as client:
         resp = client.post(
             "https://api.tavily.com/search",
             json={"api_key": api_key, "query": query, "max_results": max_results},
@@ -33,7 +33,7 @@ def _search_tavily(query: str, api_key: str, max_results: int) -> list[dict[str,
 
 
 def _search_firecrawl(query: str, api_key: str, max_results: int) -> list[dict[str, str]]:
-    with httpx.Client(timeout=15.0) as client:
+    with httpx.Client(timeout=15.0, trust_env=False) as client:
         resp = client.post(
             "https://api.firecrawl.dev/v1/search",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -56,9 +56,46 @@ def _search_firecrawl(query: str, api_key: str, max_results: int) -> list[dict[s
 MAX_DDG_BYTES = 512_000
 
 
+class _DDGResultParser(HTMLParser):
+    """Single-pass O(N) DuckDuckGo HTML result link extractor (avoids regex ReDoS)."""
+
+    def __init__(self, max_results: int) -> None:
+        super().__init__(convert_charrefs=True)
+        self.max_results = max_results
+        self.results: list[dict[str, str]] = []
+        self._in_link = False
+        self._href = ""
+        self._title_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if len(self.results) >= self.max_results:
+            return
+        if tag.lower() != "a":
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        classes = attr_map.get("class", "").split()
+        href = attr_map.get("href", "")
+        if "result__a" in classes and href:
+            self._in_link = True
+            self._href = html.unescape(href)
+            self._title_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_link and data:
+            self._title_parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._in_link and tag.lower() == "a":
+            title = " ".join("".join(self._title_parts).split())
+            self.results.append({"title": title, "url": self._href, "snippet": ""})
+            self._in_link = False
+            self._href = ""
+            self._title_parts = []
+
+
 def _search_duckduckgo(query: str, max_results: int) -> list[dict[str, str]]:
     with (
-        httpx.Client(timeout=15.0, follow_redirects=True) as client,
+        httpx.Client(timeout=15.0, follow_redirects=True, trust_env=False) as client,
         client.stream(
             "GET",
             "https://html.duckduckgo.com/html/",
@@ -76,15 +113,10 @@ def _search_duckduckgo(query: str, max_results: int) -> list[dict[str, str]]:
                 break
             chunks.append(chunk)
         body = b"".join(chunks).decode("utf-8", errors="replace")
-    results: list[dict[str, str]] = []
-    link_re = re.compile(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL)
-    for match in link_re.finditer(body):
-        url = html.unescape(match.group(1))
-        title = re.sub(r"<[^>]+>", "", html.unescape(match.group(2))).strip()
-        results.append({"title": title, "url": url, "snippet": ""})
-        if len(results) >= max_results:
-            break
-    return results
+    parser = _DDGResultParser(max_results=max_results)
+    parser.feed(body)
+    parser.close()
+    return parser.results
 
 
 class WebSearchTool(Tool):

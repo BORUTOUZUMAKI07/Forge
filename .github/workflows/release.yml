@@ -18,19 +18,10 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
-      - name: Build wheel and sdist
-        run: uv build
+      - name: Build wheel and sdist with checksums
+        run: uv run python scripts/build_release.py
       - name: Smoke-test installed CLI wheel
-        run: |
-          uv tool install --force dist/*.whl
-          forge version
-          forge --help
-      - name: Generate SHA-256 checksums
-        shell: bash
-        run: |
-          cd dist
-          sha256sum *.whl *.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+        run: uv run python scripts/smoke_install.py
       - uses: actions/upload-artifact@v4
         with:
           name: forge-dist-${{ matrix.os }}

@@ -18,4 +18,4 @@ jobs:
       - name: Secret scan
         run: python .github/scripts/check_secrets.py
       - name: Dependency CVE audit
-        run: uv run pip-audit -l --skip-editable
+        run: uvx pip-audit --strict --progress-spinner off

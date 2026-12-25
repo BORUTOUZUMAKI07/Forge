@@ -38,14 +38,16 @@ _BLOCKED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r":\(\)\s*\{\s*:\|:&\s*\}\s*;?\s*:"), "fork bomb"),
     (
-        re.compile(r"(?i)\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh|pwsh|powershell|python)\b"),
+        re.compile(
+            r"(?i)\b(curl|wget)\b[^|]*\|\s*(?:(?:/[\w./-]+/)?env\s+)?(?:/[\w./-]+/)?(sh|bash|zsh|pwsh|powershell|python(?:3)?)\b"
+        ),
         "remote script piped to shell",
     ),
     (re.compile(r"(?i)\bgit\s+push\b"), "git push is blocked by policy"),
     (re.compile(r"(?i)\b(printenv|env|set)\b\s*($|\||>)"), "potential credential/env dump"),
     (
         re.compile(
-            r"(?i)\b(cat|type|head|tail|more|less)\s+[^|;&]*(\.env\b|id_rsa|id_ed25519|\.ssh[/\\]|credentials)"
+            r"""(?i)\b(cat|type|head|tail|more|less|grep|rg)\b[^|;&]*(?:(?:\.e['"]?n['"]?v\b)|id_rsa|id_ed25519|id_ecdsa|id_dsa|\.ssh[/\\]|credentials|secrets\.|mcp_tokens\.json)"""
         ),
         "reading sensitive credential file",
     ),
@@ -58,12 +60,16 @@ _BLOCKED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\bInvoke-Expression\b|\biex\b\s*\("), "dynamic PowerShell execution"),
     (re.compile(r"(?i)\brg\b[^|;&]*\s--pre(?:\s|=)"), "ripgrep --pre executes arbitrary commands"),
     (
-        re.compile(r"(?i)\bfind\b[^|;&]*\s-(?:exec|execdir|ok|okdir|delete)\b"),
-        "find with exec/delete action",
+        re.compile(
+            r"(?i)\bfind\b[^|;&]*\s-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)\b"
+        ),
+        "find with exec/delete/write action",
     ),
     (
-        re.compile(r"(?i)\bgit\b[^|;&]*(?:--ext-diff|\bcore\.hooksPath|\bcore\.pager=|\s-c\s+)"),
-        "git config/external-diff command execution override",
+        re.compile(
+            r"(?i)\bgit\b[^|;&]*(?:--ext-diff|--textconv|--no-index|--exec-path(?:=|\s+)|--output(?:=|\s+)|\bcore\.hooksPath|\bcore\.pager=|\s-c(?:\s+\S+|[^\s-]\S*))"
+        ),
+        "git config/external-diff/file-output command override",
     ),
     (re.compile(r"(?i)\bxargs\b"), "xargs arbitrary command execution"),
     (
@@ -200,8 +206,8 @@ _SAFE_EXACT_PREFIXES: tuple[tuple[str, ...], ...] = (
     ("cargo", "clippy"),
 )
 
-# Shell chaining operators that prevent naive single-command prefix approval.
-_CHAIN_OPERATORS = re.compile(r"(?:&&|\|\||[;\|`\r\n]|>\s*/|<\(|>\(|(?<![\w\\])\$\()")
+# Shell chaining/redirection/substitution operators that prevent naive prefix approval.
+_CHAIN_OPERATORS = re.compile(r"(?:&&|\|\||[;|&`<>()\r\n]|\$\()")
 
 
 def _tokenize_command(cmd: str) -> list[str]:
@@ -225,8 +231,10 @@ def classify_command(
         if pattern.search(stripped):
             return CommandClass.BLOCKED, reason
 
-    # 2. Check explicit shell redirection outside workspace (e.g., > /etc/passwd)
-    if re.search(r">\s*(?:/etc/|/usr/|/bin/|/root/|~|[A-Za-z]:\\Windows)", stripped, re.IGNORECASE):
+    # 2. Check explicit shell redirection outside workspace (e.g., > /etc/passwd or > C:/Windows/...)
+    if re.search(
+        r">\s*(?:/etc/|/usr/|/bin/|/root/|~|[A-Za-z]:[/\\]Windows)", stripped, re.IGNORECASE
+    ):
         return CommandClass.BLOCKED, "redirection to system directory"
 
     # 3. Check ASK patterns.
@@ -241,7 +249,7 @@ def classify_command(
         return CommandClass.ASK, "multi-line shell command requires approval"
     if _CHAIN_OPERATORS.search(stripped):
         segments = re.split(r"&&|\|\||;", stripped)
-        if len(segments) > 1 and not re.search(r"[|`]|>\s*/|<\(|>\(|\$\(", stripped):
+        if len(segments) > 1 and not re.search(r"[|`<>()\r\n]|(?<!&)&(?!&)|\$\(", stripped):
             all_safe = True
             for seg in segments:
                 seg_cls, _ = classify_command(seg, allow_network_commands=allow_network_commands)

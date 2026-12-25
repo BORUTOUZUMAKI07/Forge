@@ -55,48 +55,57 @@ def load_eval_tasks(suite_path: Path, *, limit: int | None = None) -> list[EvalT
     return tasks
 
 
+def _safe_task_slug(task_id: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in task_id.strip())
+    return cleaned[:48] or "task"
+
+
 def _init_temp_git_repo(src: Path, dst: Path) -> None:
     shutil.copytree(
         src, dst, ignore=shutil.ignore_patterns(".git", ".forge", "__pycache__", ".pytest_cache")
     )
     if shutil.which("git"):
         safe_arg = f"safe.directory={dst.resolve().as_posix()}"
-        subprocess.run(["git", "init", "-q"], cwd=str(dst), check=False)
-        subprocess.run(
-            ["git", "-c", safe_arg, "config", "user.email", "eval@forge.local"],
-            cwd=str(dst),
-            check=False,
-        )
-        subprocess.run(
-            ["git", "-c", safe_arg, "config", "user.name", "Forge Eval"],
-            cwd=str(dst),
-            check=False,
-        )
-        subprocess.run(["git", "-c", safe_arg, "add", "."], cwd=str(dst), check=False)
-        subprocess.run(
-            ["git", "-c", safe_arg, "commit", "-q", "-m", "fixture baseline"],
-            cwd=str(dst),
-            check=False,
-        )
+        for git_args in (
+            ["init", "-q"],
+            ["-c", safe_arg, "config", "user.email", "eval@forge.local"],
+            ["-c", safe_arg, "config", "user.name", "Forge Eval"],
+            ["-c", safe_arg, "add", "."],
+            ["-c", safe_arg, "commit", "-q", "-m", "fixture baseline"],
+        ):
+            subprocess.run(
+                ["git", *git_args],
+                cwd=str(dst),
+                capture_output=True,
+                timeout=30.0,
+                check=False,
+            )
 
 
 def _retain_traces(workdir: Path, trace_dir: Path, task_id: str) -> None:
     """Copy JSONL session traces before the isolated temp workspace disappears."""
+    slug = _safe_task_slug(task_id)
     try:
         traces = workdir / ".forge" / "traces"
         if traces.is_dir():
-            for src_trace in traces.glob("*.jsonl"):
-                shutil.copy2(src_trace, trace_dir / f"{task_id}_{src_trace.name}")
+            for pattern in ("*.jsonl", "*.jsonl.1"):
+                for src_trace in traces.glob(pattern):
+                    shutil.copy2(src_trace, trace_dir / f"{slug}_{src_trace.name}")
     except Exception:
         pass
 
 
-def _retry_is_worthwhile(
+def _retry_wait_seconds(
     config: ForgeConfig, cooldown: ProviderCooldown, *, max_wait_seconds: float = 20.0
-) -> bool:
-    """Avoid pointless immediate retries when every configured provider is cooling down."""
+) -> float | None:
+    """Return shortest cooldown to sleep before retry, or None if all providers exceed cap."""
     providers = config.configured_providers()
-    return not providers or any(cooldown.remaining(p) <= max_wait_seconds for p in providers)
+    if not providers:
+        return 0.0
+    best = min(cooldown.remaining(p) for p in providers)
+    if best > max_wait_seconds:
+        return None
+    return max(0.0, best)
 
 
 def _run_eval_task(
@@ -111,13 +120,17 @@ def _run_eval_task(
     provider_error_retries: int,
 ) -> EvalTaskResult:
     """Run one task, optionally retrying ONLY provider-unavailable failures."""
+    from forge.safety.redact import redact_text
+
     wall_accum = 0.0
     tokens_accum = 0
     repairs_accum = 0
+    cost_accum: float | None = None
+    slug = _safe_task_slug(task.id)
 
     for attempt in range(provider_error_retries + 1):
         attempt_start = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix=f"forge_eval_{task.id}_") as tmp:
+        with tempfile.TemporaryDirectory(prefix=f"forge_eval_{slug}_") as tmp:
             workdir = Path(tmp) / "repo"
             _init_temp_git_repo(fixture_path, workdir)
             gw = gateway_factory(task, task_config) if gateway_factory else None
@@ -134,15 +147,13 @@ def _run_eval_task(
                 )
             except ForgeError as exc:
                 wall_accum += time.monotonic() - attempt_start
-                if keep_traces:
-                    _retain_traces(workdir, trace_dir, task.id)
                 category = "provider_unavailable" if is_provider_unavailable(exc) else "task"
-                if (
-                    category == "provider_unavailable"
-                    and attempt < provider_error_retries
-                    and _retry_is_worthwhile(task_config, cooldown)
-                ):
-                    continue
+                if category == "provider_unavailable" and attempt < provider_error_retries:
+                    wait_s = _retry_wait_seconds(task_config, cooldown)
+                    if wait_s is not None:
+                        if wait_s > 0:
+                            time.sleep(wait_s)
+                        continue
                 return EvalTaskResult(
                     task_id=task.id,
                     repo_fixture=task.repo_fixture,
@@ -152,8 +163,8 @@ def _run_eval_task(
                     wall_time_seconds=round(wall_accum, 3),
                     repairs_used=repairs_accum,
                     total_tokens=tokens_accum,
-                    cost_usd=None,
-                    failure_reason=str(exc),
+                    cost_usd=cost_accum,
+                    failure_reason=redact_text(str(exc)),
                     failure_category=category,
                     provider_retries=attempt,
                 )
@@ -165,15 +176,20 @@ def _run_eval_task(
             wall_accum += verdict.wall_time_seconds
             tokens_accum += verdict.total_tokens
             repairs_accum += verdict.repairs_used
+            if verdict.cost_usd is not None:
+                cost_accum = (cost_accum or 0.0) + verdict.cost_usd
             matched = verdict.status.value == task.expected_verdict
             category = "provider_unavailable" if verdict.provider_unavailable else "task"
             if (
                 category == "provider_unavailable"
                 and not matched
                 and attempt < provider_error_retries
-                and _retry_is_worthwhile(task_config, cooldown)
             ):
-                continue
+                wait_s = _retry_wait_seconds(task_config, cooldown)
+                if wait_s is not None:
+                    if wait_s > 0:
+                        time.sleep(wait_s)
+                    continue
             return EvalTaskResult(
                 task_id=task.id,
                 repo_fixture=task.repo_fixture,
@@ -183,8 +199,8 @@ def _run_eval_task(
                 wall_time_seconds=round(wall_accum, 3),
                 repairs_used=repairs_accum,
                 total_tokens=tokens_accum,
-                cost_usd=verdict.cost_usd,
-                failure_reason="" if matched else verdict.reason,
+                cost_usd=cost_accum,
+                failure_reason="" if matched else redact_text(verdict.reason),
                 failure_category=category,
                 provider_retries=attempt,
             )

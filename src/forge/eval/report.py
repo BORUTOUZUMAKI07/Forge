@@ -105,9 +105,14 @@ def render_eval_markdown(report: EvalReport) -> str:
     ]
     for r in report.results:
         match_str = "PASS" if r.matched else "FAIL"
-        notes = r.failure_reason.replace("\n", " ")[:80] if not r.matched else ""
+        safe_id = r.task_id.replace("\r", "").replace("\n", " ").replace("|", "\\|")
+        notes = (
+            r.failure_reason.replace("\r", "").replace("\n", " ").replace("|", "\\|")[:80]
+            if not r.matched
+            else ""
+        )
         lines.append(
-            f"| {r.task_id} | {r.expected_verdict} | {r.actual_verdict} | {match_str} "
+            f"| {safe_id} | {r.expected_verdict} | {r.actual_verdict} | {match_str} "
             f"| {r.wall_time_seconds:.2f} | {r.repairs_used} | {r.total_tokens} "
             f"| {r.provider_retries} | {notes} |"
         )

@@ -224,7 +224,18 @@ class ModelProvider(ABC):
     def _get_client(self, timeout_seconds: float) -> tuple[httpx.Client, bool]:
         if self._client is not None:
             return self._client, False
-        return httpx.Client(timeout=timeout_seconds), True
+        owned: httpx.Client | None = getattr(self, "_owned_client", None)
+        if owned is None:
+            owned = httpx.Client(timeout=timeout_seconds, trust_env=False)
+            self._owned_client: httpx.Client | None = owned
+        return owned, False
+
+    def close(self) -> None:
+        """Close any lazily pooled HTTP client owned by this provider."""
+        owned: httpx.Client | None = getattr(self, "_owned_client", None)
+        if owned is not None:
+            owned.close()
+            self._owned_client = None
 
     def _raise_http_error(self, resp: httpx.Response) -> None:
         status = resp.status_code

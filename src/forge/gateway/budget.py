@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 
@@ -45,6 +46,7 @@ class BudgetGuard:
     ) -> None:
         self.session_id = session_id
         self.limits = limits
+        self._lock = threading.Lock()
         self._start_monotonic = time.monotonic()
         if initial is not None:
             self._snapshot = initial.model_copy(deep=True)
@@ -53,12 +55,16 @@ class BudgetGuard:
             self._snapshot = BudgetSnapshot(session_id=session_id)
             self._prior_wall_time = 0.0
 
-    def snapshot(self) -> BudgetSnapshot:
-        """Return a fresh copy of current usage including elapsed wall time."""
+    def _snapshot_unlocked(self) -> BudgetSnapshot:
         elapsed = self._prior_wall_time + (time.monotonic() - self._start_monotonic)
         snap = self._snapshot.model_copy(deep=True)
         snap.wall_time_seconds = round(elapsed, 3)
         return snap
+
+    def snapshot(self) -> BudgetSnapshot:
+        """Return a fresh copy of current usage including elapsed wall time."""
+        with self._lock:
+            return self._snapshot_unlocked()
 
     def check_wall_time(self) -> None:
         elapsed = self.snapshot().wall_time_seconds
@@ -68,53 +74,86 @@ class BudgetGuard:
             )
 
     def check_step(self) -> None:
-        self.check_wall_time()
-        if self._snapshot.steps_used >= self.limits.max_steps:
-            raise BudgetExceededError(
-                f"Step budget exceeded ({self._snapshot.steps_used} >= {self.limits.max_steps})."
-            )
+        with self._lock:
+            snap = self._snapshot_unlocked()
+            if snap.wall_time_seconds >= self.limits.max_wall_time_seconds:
+                raise BudgetExceededError(
+                    f"Wall time budget exceeded ({snap.wall_time_seconds:.1f}s >= {self.limits.max_wall_time_seconds}s)."
+                )
+            if snap.steps_used >= self.limits.max_steps:
+                raise BudgetExceededError(
+                    f"Step budget exceeded ({snap.steps_used} >= {self.limits.max_steps})."
+                )
 
     def consume_step(self) -> None:
-        self.check_step()
-        self._snapshot.steps_used += 1
+        with self._lock:
+            snap = self._snapshot_unlocked()
+            if snap.wall_time_seconds >= self.limits.max_wall_time_seconds:
+                raise BudgetExceededError(
+                    f"Wall time budget exceeded ({snap.wall_time_seconds:.1f}s >= {self.limits.max_wall_time_seconds}s)."
+                )
+            if snap.steps_used >= self.limits.max_steps:
+                raise BudgetExceededError(
+                    f"Step budget exceeded ({snap.steps_used} >= {self.limits.max_steps})."
+                )
+            self._snapshot.steps_used += 1
 
     def check_repair(self) -> None:
-        self.check_wall_time()
-        if self._snapshot.repairs_used >= self.limits.max_repairs:
-            raise BudgetExceededError(
-                f"Repair budget exceeded ({self._snapshot.repairs_used} >= {self.limits.max_repairs})."
-            )
+        with self._lock:
+            snap = self._snapshot_unlocked()
+            if snap.wall_time_seconds >= self.limits.max_wall_time_seconds:
+                raise BudgetExceededError(
+                    f"Wall time budget exceeded ({snap.wall_time_seconds:.1f}s >= {self.limits.max_wall_time_seconds}s)."
+                )
+            if snap.repairs_used >= self.limits.max_repairs:
+                raise BudgetExceededError(
+                    f"Repair budget exceeded ({snap.repairs_used} >= {self.limits.max_repairs})."
+                )
 
     def consume_repair(self) -> None:
-        self.check_repair()
-        self._snapshot.repairs_used += 1
+        with self._lock:
+            snap = self._snapshot_unlocked()
+            if snap.wall_time_seconds >= self.limits.max_wall_time_seconds:
+                raise BudgetExceededError(
+                    f"Wall time budget exceeded ({snap.wall_time_seconds:.1f}s >= {self.limits.max_wall_time_seconds}s)."
+                )
+            if snap.repairs_used >= self.limits.max_repairs:
+                raise BudgetExceededError(
+                    f"Repair budget exceeded ({snap.repairs_used} >= {self.limits.max_repairs})."
+                )
+            self._snapshot.repairs_used += 1
 
     def check_before_model_call(self, estimated_prompt_tokens: int = 0) -> None:
         """Mandatory choke point called before EVERY model invocation."""
-        self.check_wall_time()
-        snap = self._snapshot
-        if snap.total_tokens >= self.limits.max_tokens_per_run:
-            raise BudgetExceededError(
-                f"Total token budget exceeded ({snap.total_tokens} >= {self.limits.max_tokens_per_run})."
-            )
-        if estimated_prompt_tokens > self.limits.max_prompt_tokens:
-            raise BudgetExceededError(
-                f"Prompt token estimate ({estimated_prompt_tokens}) exceeds MAX_PROMPT_TOKENS ({self.limits.max_prompt_tokens})."
-            )
-        if snap.total_tokens + estimated_prompt_tokens > self.limits.max_tokens_per_run:
-            raise BudgetExceededError(
-                f"Estimated call tokens ({snap.total_tokens + estimated_prompt_tokens}) would exceed MAX_TOKENS_PER_RUN ({self.limits.max_tokens_per_run})."
-            )
-        if self.limits.max_cost_usd > 0 and snap.cost_usd >= self.limits.max_cost_usd:
-            raise BudgetExceededError(
-                f"Cost budget exceeded (${snap.cost_usd:.6f} >= ${self.limits.max_cost_usd:.6f})."
-            )
+        with self._lock:
+            snap = self._snapshot_unlocked()
+            if snap.wall_time_seconds >= self.limits.max_wall_time_seconds:
+                raise BudgetExceededError(
+                    f"Wall time budget exceeded ({snap.wall_time_seconds:.1f}s >= {self.limits.max_wall_time_seconds}s)."
+                )
+            if snap.total_tokens >= self.limits.max_tokens_per_run:
+                raise BudgetExceededError(
+                    f"Total token budget exceeded ({snap.total_tokens} >= {self.limits.max_tokens_per_run})."
+                )
+            if estimated_prompt_tokens > self.limits.max_prompt_tokens:
+                raise BudgetExceededError(
+                    f"Prompt token estimate ({estimated_prompt_tokens}) exceeds MAX_PROMPT_TOKENS ({self.limits.max_prompt_tokens})."
+                )
+            if snap.total_tokens + estimated_prompt_tokens > self.limits.max_tokens_per_run:
+                raise BudgetExceededError(
+                    f"Estimated call tokens ({snap.total_tokens + estimated_prompt_tokens}) would exceed MAX_TOKENS_PER_RUN ({self.limits.max_tokens_per_run})."
+                )
+            if self.limits.max_cost_usd > 0 and snap.cost_usd >= self.limits.max_cost_usd:
+                raise BudgetExceededError(
+                    f"Cost budget exceeded (${snap.cost_usd:.6f} >= ${self.limits.max_cost_usd:.6f})."
+                )
 
     def record_model_response(self, response: ModelResponse) -> None:
         """Accumulate actual (or best-effort estimated) usage from a model response."""
-        self._snapshot.prompt_tokens += max(0, response.prompt_tokens)
-        self._snapshot.completion_tokens += max(0, response.completion_tokens)
-        total = response.total_tokens or (response.prompt_tokens + response.completion_tokens)
-        self._snapshot.total_tokens += max(0, total)
-        if response.cost_usd is not None:
-            self._snapshot.cost_usd += max(0.0, response.cost_usd)
+        with self._lock:
+            self._snapshot.prompt_tokens += max(0, response.prompt_tokens)
+            self._snapshot.completion_tokens += max(0, response.completion_tokens)
+            total = response.total_tokens or (response.prompt_tokens + response.completion_tokens)
+            self._snapshot.total_tokens += max(0, total)
+            if response.cost_usd is not None:
+                self._snapshot.cost_usd += max(0.0, response.cost_usd)

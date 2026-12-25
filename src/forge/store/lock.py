@@ -12,6 +12,18 @@ from types import TracebackType
 from forge.errors import ForgeError
 
 
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """Replace `dst` with `src`, retrying briefly on transient Windows PermissionError."""
+    for attempt in range(4):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.03 * (attempt + 1))
+
+
 def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
     """Write text atomically via temp file + flush + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -22,11 +34,17 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> N
     )
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as fh:
+        try:
+            fh = os.fdopen(fd, "w", encoding=encoding, newline="\n")
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
     except Exception:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
@@ -43,11 +61,17 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
     )
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "wb") as fh:
+        try:
+            fh = os.fdopen(fd, "wb")
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
     except Exception:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
@@ -79,8 +103,11 @@ class FileLock:
         self.timeout_seconds = max(0.0, timeout_seconds)
         self.poll_interval = poll_interval
         self._fd: int | None = None
+        self._token: str = ""
 
     def acquire(self) -> None:
+        import secrets
+
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + self.timeout_seconds
         while True:
@@ -89,8 +116,11 @@ class FileLock:
                     str(self.lock_path),
                     os.O_CREAT | os.O_EXCL | os.O_WRONLY,
                 )
+                token = secrets.token_hex(8)
                 try:
-                    payload = f"pid={os.getpid()} ts={time.time():.3f}\n".encode("ascii")
+                    payload = f"pid={os.getpid()} ts={time.time():.3f} tok={token}\n".encode(
+                        "ascii"
+                    )
                     os.write(fd, payload)
                     os.fsync(fd)
                 except OSError:
@@ -100,6 +130,7 @@ class FileLock:
                         self.lock_path.unlink(missing_ok=True)
                     raise
                 self._fd = fd
+                self._token = token
                 return
             except FileExistsError:
                 if time.monotonic() >= deadline:
@@ -119,8 +150,17 @@ class FileLock:
         with contextlib.suppress(OSError):
             os.close(self._fd)
         self._fd = None
-        with contextlib.suppress(OSError):
-            self.lock_path.unlink(missing_ok=True)
+        token = self._token
+        self._token = ""
+        # Only unlink if we still own the lock file (prevents deleting a newer owner's lock).
+        if token:
+            with contextlib.suppress(OSError):
+                raw = self.lock_path.read_text(encoding="ascii", errors="replace")
+                if f"tok={token}" in raw:
+                    self.lock_path.unlink(missing_ok=True)
+        else:
+            with contextlib.suppress(OSError):
+                self.lock_path.unlink(missing_ok=True)
 
     def __enter__(self) -> FileLock:
         self.acquire()

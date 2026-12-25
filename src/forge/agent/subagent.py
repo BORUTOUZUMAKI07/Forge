@@ -163,11 +163,28 @@ def run_subagents_parallel(
     workers = max(1, min(max_workers, len(specs)))
 
     def _run_one(spec: SubagentSpec) -> FinalVerdict:
+        child_gw: ModelGateway | None = None
+        if gateway is not None:
+            child_gw = ModelGateway(
+                gateway.providers,
+                provider_order=gateway.provider_order,
+                default_model=gateway.default_model,
+                fast_model=gateway.fast_model,
+                temperature=gateway.temperature,
+                timeout_seconds=gateway.timeout_seconds,
+                max_retries=gateway.max_retries,
+                budget_guard=None,
+                cache=gateway.cache,
+                sleep_fn=gateway._sleep,
+                backoff_base_seconds=gateway._backoff_base,
+                max_backoff_seconds=gateway._max_backoff,
+                cooldown=gateway.cooldown,
+            )
         return run_subagent(
             parent_config=parent_config,
             repo_root=repo_root,
             spec=spec,
-            gateway=gateway,
+            gateway=child_gw,
         )
 
     with ThreadPoolExecutor(max_workers=workers) as pool:

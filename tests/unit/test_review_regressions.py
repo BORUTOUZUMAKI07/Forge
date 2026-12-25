@@ -398,15 +398,15 @@ def test_web_fetch_pins_resolved_ip_and_sni(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_executor_tracks_shell_mutations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from forge.agent import executor as executor_mod
     from forge.agent.executor import ActionExecutor
     from forge.agent.rollback import RollbackManager
     from forge.store.audit import AuditLog
-    from forge.tools import git_tools
     from forge.tools.registry import build_default_registry
     from forge.types import AgentAction
 
-    states = iter([[], ["generated.txt"]])
-    monkeypatch.setattr(git_tools, "get_changed_files", lambda _root: next(states))
+    states = iter([(set(), set()), ({"generated.txt"}, set())])
+    monkeypatch.setattr(executor_mod, "_snapshot_git_status_files", lambda _root: next(states))
 
     jail = WorkspaceJail(tmp_path)
     rm = RollbackManager(jail, backup_root=tmp_path / ".forge" / "snapshots")

@@ -152,7 +152,7 @@ def stream_openai_with_tools(
     assert active_client is not None
 
     chunks: list[str] = []
-    assembled_calls: dict[int, dict[str, str]] = {}
+    assembled_calls: dict[int, dict[str, Any]] = {}
     model_used = chosen_model
     raw_id: str | None = None
     prompt_tokens = 0
@@ -210,22 +210,28 @@ def stream_openai_with_tools(
                         if not isinstance(tc, dict):
                             continue
                         idx = int(tc.get("index") or 0)
-                        slot = assembled_calls.setdefault(idx, {"id": "", "name": "", "args": ""})
+                        slot = assembled_calls.setdefault(
+                            idx, {"id": "", "name_parts": [], "arg_parts": []}
+                        )
                         if tc.get("id") and not slot["id"]:
                             slot["id"] = str(tc["id"])
                         fn = tc.get("function") or {}
                         if isinstance(fn, dict):
                             if fn.get("name"):
-                                slot["name"] += str(fn["name"])
+                                slot["name_parts"].append(str(fn["name"]))
                             if fn.get("arguments"):
-                                slot["args"] += str(fn["arguments"])
+                                slot["arg_parts"].append(str(fn["arguments"]))
                 usage = event.get("usage")
                 if isinstance(usage, dict):
                     prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
                     completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
                     total_tokens = int(usage.get("total_tokens") or total_tokens)
                     raw_cost = usage.get("cost")
-                    if isinstance(raw_cost, int | float):
+                    if (
+                        not isinstance(raw_cost, bool)
+                        and isinstance(raw_cost, int | float)
+                        and raw_cost >= 0
+                    ):
                         cost_usd = float(raw_cost)
     except (httpx.TransportError, httpx.DecodingError) as exc:
         raise ProviderError(
@@ -242,21 +248,22 @@ def stream_openai_with_tools(
     parsed_calls: list[dict[str, Any]] = []
     for idx in sorted(assembled_calls):
         slot = assembled_calls[idx]
-        if not slot["name"].strip():
+        name = "".join(slot["name_parts"]).strip()
+        if not name:
             continue
-        raw_arg_str = slot["args"].strip()
+        raw_arg_str = "".join(slot["arg_parts"]).strip()
         try:
             parsed_args = json.loads(raw_arg_str) if raw_arg_str else {}
         except json.JSONDecodeError as exc:
             raise ProviderError(
-                f"{provider_name} returned malformed tool-call JSON for '{slot['name'].strip()}': {exc}",
+                f"{provider_name} returned malformed tool-call JSON for '{name}': {exc}",
                 provider=provider_name,
                 retryable=False,
                 error_kind="malformed_tool_call",
             ) from exc
         if not isinstance(parsed_args, dict):
             raise ProviderError(
-                f"{provider_name} returned non-object tool-call arguments for '{slot['name'].strip()}'",
+                f"{provider_name} returned non-object tool-call arguments for '{name}'",
                 provider=provider_name,
                 retryable=False,
                 error_kind="malformed_tool_call",
@@ -264,7 +271,7 @@ def stream_openai_with_tools(
         parsed_calls.append(
             {
                 "id": slot["id"] or f"stream_call_{idx}",
-                "name": slot["name"].strip(),
+                "name": name,
                 "arguments": parsed_args,
             }
         )

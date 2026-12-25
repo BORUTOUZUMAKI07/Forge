@@ -43,11 +43,11 @@ def build_os_sandbox_command(
             "--ro-bind",
             "/",
             "/",
+            "--tmpfs",
+            "/tmp",  # nosec B108
             "--bind",
             root,
             root,
-            "--tmpfs",
-            "/tmp",  # nosec B108
             "--proc",
             "/proc",
             "--dev",
@@ -135,11 +135,15 @@ class OSSandbox:
         from forge.tools.shell import build_sanitized_env
 
         argv = self.build_command(shell_cmd, workdir_rel=workdir_rel)
+        target_dir = (
+            self.repo_root if workdir_rel in {"", "."} else (self.repo_root / workdir_rel).resolve()
+        )
         start = time.perf_counter()
         timed_out = False
         try:
             proc = subprocess.run(
                 argv,
+                cwd=str(target_dir) if self.backend == "sandbox-exec" else None,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

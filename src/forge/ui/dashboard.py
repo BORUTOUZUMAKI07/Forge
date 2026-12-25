@@ -70,6 +70,8 @@ class LiveDashboard:
         self.stream_buffer: str = ""
         self._cached_diff_src: str | None = None
         self._cached_diff_panel: Panel | None = None
+        self._diff_gen: int = 0
+        self._last_token_render: float = 0.0
         self._lock = threading.Lock()
         self._live: Live | None = None
 
@@ -125,9 +127,15 @@ class LiveDashboard:
             self._update()
 
         def on_token(delta: str) -> None:
+            now = time.monotonic()
+            should_render = False
             with self._lock:
                 self.stream_buffer = (self.stream_buffer + redact_text(delta))[-1200:]
-            self._update()
+                if now - self._last_token_render >= 0.12:
+                    self._last_token_render = now
+                    should_render = True
+            if should_render:
+                self._update()
 
         def on_verify(res: VerificationResult) -> None:
             badge = (
@@ -156,12 +164,16 @@ class LiveDashboard:
         )
 
     def _refresh_diff(self) -> None:
+        with self._lock:
+            self._diff_gen += 1
+            gen = self._diff_gen
         try:
             diff_val = redact_text(get_git_diff_text(self.repo_root))
         except Exception:
             diff_val = ""
         with self._lock:
-            self.last_diff = diff_val
+            if gen == self._diff_gen:
+                self.last_diff = diff_val
 
     def _build_header(self, *, state: AgentState, tokens_used: int) -> Panel:
         elapsed = time.monotonic() - self._start
@@ -204,8 +216,9 @@ class LiveDashboard:
         return Panel(table, title="Timeline", border_style="bright_blue", padding=(0, 1))
 
     def _build_diff_panel(self, *, last_diff: str) -> Panel:
-        if last_diff == self._cached_diff_src and self._cached_diff_panel is not None:
-            return self._cached_diff_panel
+        with self._lock:
+            if last_diff == self._cached_diff_src and self._cached_diff_panel is not None:
+                return self._cached_diff_panel
         if not last_diff.strip():
             panel = Panel(
                 Text("No file edits yet.", style="dim italic"),
@@ -216,8 +229,9 @@ class LiveDashboard:
             preview = "\n".join(last_diff.splitlines()[:28])
             syntax = Syntax(preview, "diff", theme="monokai", line_numbers=False, word_wrap=True)
             panel = Panel(syntax, title="Live Diff", border_style="green", padding=(0, 1))
-        self._cached_diff_src = last_diff
-        self._cached_diff_panel = panel
+        with self._lock:
+            self._cached_diff_src = last_diff
+            self._cached_diff_panel = panel
         return panel
 
     def _build_stream_panel(self, *, stream_buffer: str) -> Panel:
@@ -268,20 +282,26 @@ class LiveDashboard:
         return layout
 
     def _update(self) -> None:
-        if self._live is not None:
-            self._live.update(self.render())
+        with self._lock:
+            live = self._live
+        if live is not None:
+            live.update(self.render())
 
     def __enter__(self) -> LiveDashboard:
-        self._live = Live(
+        live = Live(
             self.render(),
             console=self.console,
             refresh_per_second=6,
             transient=False,
         )
-        self._live.__enter__()
+        with self._lock:
+            self._live = live
+        live.__enter__()
         return self
 
     def __exit__(self, *args: object) -> None:
-        if self._live is not None:
-            self._live.__exit__(None, None, None)
+        with self._lock:
+            live = self._live
             self._live = None
+        if live is not None:
+            live.__exit__(None, None, None)

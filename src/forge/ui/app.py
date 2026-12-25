@@ -136,13 +136,16 @@ class TUISessionController:
             self.pending_approvals.append(req)
 
     def request_approval(self, req: ApprovalRequest, *, timeout: float = 600.0) -> str:
-        """Block until the user resolves this approval via /approve (deny on timeout)."""
+        """Block until the user resolves this approval via /approve (deny on timeout or cancel)."""
         wait_q: queue.Queue[str] = queue.Queue(maxsize=1)
         with self._approval_lock:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                return "deny"
             self._approval_queues[id(req)] = wait_q
             self.pending_approvals.append(req)
-        if self.on_approval is not None:
-            self.on_approval(req)
+            cb = self.on_approval
+        if cb is not None:
+            cb(req)
         try:
             return wait_q.get(timeout=timeout)
         except queue.Empty:
@@ -613,18 +616,28 @@ def build_textual_app(
                     _write(f"[bold red]Unexpected error:[/] {escape(redact_text(str(exc)))}")
                 finally:
                     if mcp_manager is not None:
-                        mcp_manager.close()
+                        with contextlib.suppress(Exception):
+                            mcp_manager.close()
                     if runner is not None:
-                        runner.close()
+                        with contextlib.suppress(Exception):
+                            runner.close()
                     if wt is not None:
-                        wt.cleanup()
+                        with contextlib.suppress(Exception):
+                            wt.cleanup()
                     active_repo = repo_root
-                    ctrl.on_approval = None
-                    ctrl.cancel_event = None
+                    with ctrl._approval_lock:
+                        ctrl.on_approval = None
+                        ctrl.cancel_event = None
                     _status("ready")
                     busy.release()
 
-            threading.Thread(target=_worker, daemon=True).start()
+            try:
+                threading.Thread(target=_worker, daemon=True).start()
+            except Exception as exc:
+                busy.release()
+                self._write_transcript(
+                    f"[bold red]Failed to start worker thread:[/] {escape(redact_text(str(exc)))}"
+                )
 
     return ForgeTextualApp(), ctrl
 

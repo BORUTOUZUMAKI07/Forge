@@ -156,11 +156,24 @@ class ContextAssembler:
         )
 
         # 5. Relevant source/test files (prioritizing touched files, explicit extras, then lexical score)
+        def _safe_repo_rel(raw_rel: str) -> str | None:
+            norm = raw_rel.replace("\\", "/")
+            if is_sensitive_read_path(norm):
+                return None
+            try:
+                resolved = (root / norm).resolve()
+                resolved_rel = resolved.relative_to(root).as_posix()
+            except (OSError, ValueError):
+                return None
+            if is_sensitive_read_path(resolved_rel) or not resolved.is_file():
+                return None
+            return resolved_rel
+
         chosen: list[str] = []
         for f in (touched_files or []) + (extra_files or []):
-            norm = f.replace("\\", "/")
-            if not is_sensitive_read_path(norm) and norm not in chosen and (root / norm).is_file():
-                chosen.append(norm)
+            safe_rel = _safe_repo_rel(f)
+            if safe_rel is not None and safe_rel not in chosen:
+                chosen.append(safe_rel)
 
         # Search hits
         search_hits = search_relevant_snippets(root, keywords, max_total=24) if keywords else []
@@ -191,9 +204,10 @@ class ContextAssembler:
             chosen.append(rel)
 
         for rel in chosen[:max_source_files]:
-            full = root / rel
-            if not full.is_file():
+            safe_rel = _safe_repo_rel(rel)
+            if safe_rel is None:
                 continue
+            full = (root / safe_rel).resolve()
             raw_content = _read_truncated_file(full, max_chars=self.max_file_chars)
             if not raw_content:
                 continue

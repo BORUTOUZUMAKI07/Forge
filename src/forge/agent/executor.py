@@ -47,6 +47,8 @@ def _list_untracked_files(repo_root: Any) -> set[str]:
             cwd=str(repo_root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5.0,
             check=False,
         )
@@ -57,6 +59,44 @@ def _list_untracked_files(repo_root: Any) -> set[str]:
         }
     except (OSError, subprocess.SubprocessError):
         return set()
+
+
+def _snapshot_git_status_files(repo_root: Any) -> tuple[set[str], set[str]]:
+    """Return `(tracked_changed, untracked)` in a single `git status --porcelain -z -uall` call."""
+    try:
+        safe = f"safe.directory={repo_root.resolve().as_posix()}"
+        proc = subprocess.run(
+            ["git", "-c", safe, "status", "--porcelain", "-z", "-uall"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return set(), set()
+        tracked: set[str] = set()
+        untracked: set[str] = set()
+        entries = proc.stdout.split("\0")
+        i = 0
+        while i < len(entries):
+            entry = entries[i]
+            i += 1
+            if len(entry) < 4:
+                continue
+            status = entry[:2]
+            path = entry[3:].replace("\\", "/")
+            if ("R" in status or "C" in status) and i < len(entries):
+                i += 1
+            if status == "??":
+                untracked.add(path)
+            else:
+                tracked.add(path)
+        return tracked, untracked
+    except (OSError, subprocess.SubprocessError):
+        return set(), set()
 
 
 @dataclass(frozen=True)
@@ -312,26 +352,46 @@ class ActionExecutor:
                 str(tc.get("name", "")) in _READ_ONLY_TOOLS for tc in batch
             )
             if all_read_only:
-                parsed_calls = [
+                parsed_calls: list[tuple[str, str, dict[str, Any]]] = [
                     (
                         str(tc.get("id") or f"call_{idx}"),
                         str(tc.get("name", "")),
-                        tc.get("args") if isinstance(tc.get("args"), dict) else {},
+                        dict(tc["args"]) if isinstance(tc.get("args"), dict) else {},
                     )
                     for idx, tc in enumerate(batch)
                 ]
+
+                # Check permissions sequentially on the main thread before fanning out
+                # so ApprovalManager/PermissionEngine never race across worker threads.
+                allowed_calls: list[tuple[str, str, dict[str, Any]]] = []
+                denied_map: dict[int, tuple[str, str, dict[str, Any], ToolResult]] = {}
+                for pos, (cid, name, args_map) in enumerate(parsed_calls):
+                    allowed, deny_reason = self._check_permission(name, args_map, tool_ctx)
+                    if not allowed:
+                        denied_map[pos] = (
+                            cid,
+                            name,
+                            args_map,
+                            ToolResult(ok=False, error=deny_reason),
+                        )
+                    else:
+                        allowed_calls.append((cid, name, args_map))
 
                 def _invoke(
                     item: tuple[str, str, dict[str, Any]],
                 ) -> tuple[str, str, dict[str, Any], ToolResult]:
                     cid, name, args_map = item
-                    allowed, deny_reason = self._check_permission(name, args_map, tool_ctx)
-                    if not allowed:
-                        return cid, name, args_map, ToolResult(ok=False, error=deny_reason)
                     return cid, name, args_map, self._registry.invoke(name, tool_ctx, args_map)
 
-                with ThreadPoolExecutor(max_workers=min(4, len(parsed_calls))) as pool:
-                    parallel_out = list(pool.map(_invoke, parsed_calls))
+                if allowed_calls:
+                    with ThreadPoolExecutor(max_workers=min(4, len(allowed_calls))) as pool:
+                        ran_iter = iter(pool.map(_invoke, allowed_calls))
+                        parallel_out = [
+                            denied_map[pos] if pos in denied_map else next(ran_iter)
+                            for pos in range(len(parsed_calls))
+                        ]
+                else:
+                    parallel_out = [denied_map[pos] for pos in range(len(parsed_calls))]
 
                 recorded_parallel: list[tuple[str, str, ToolResult]] = []
                 for p_cid, p_name, p_args, p_res in parallel_out:
@@ -396,17 +456,16 @@ class ActionExecutor:
                     ):
                         self._rollback.snapshot_file(targs["path"])
                     elif tname == "run_command":
-                        from forge.tools.git_tools import get_changed_files
-
-                        pre_shell_files = set(get_changed_files(tool_ctx.jail.repo_root))
-                        pre_untracked_files = _list_untracked_files(tool_ctx.jail.repo_root)
+                        pre_shell_files, pre_untracked_files = _snapshot_git_status_files(
+                            tool_ctx.jail.repo_root
+                        )
 
                 res = self._registry.invoke(tname, tool_ctx, targs)
                 recorded_seq.append((tc_id, tname, res))
                 if pre_shell_files is not None:
-                    from forge.tools.git_tools import get_changed_files
-
-                    post_shell_files = set(get_changed_files(tool_ctx.jail.repo_root))
+                    post_shell_files, post_untracked = _snapshot_git_status_files(
+                        tool_ctx.jail.repo_root
+                    )
                     delta = sorted(post_shell_files - pre_shell_files)
                     if delta:
                         self._rollback.record_shell_mutations(delta)
@@ -414,7 +473,6 @@ class ActionExecutor:
                             "SHELL MUTATION (outside patch rollback): " + ", ".join(delta)
                         )
                     if pre_untracked_files is not None:
-                        post_untracked = _list_untracked_files(tool_ctx.jail.repo_root)
                         created = sorted(post_untracked - pre_untracked_files)
                         if created:
                             self._rollback.record_shell_untracked(created)
@@ -433,11 +491,27 @@ class ActionExecutor:
                     if isinstance(cmd_val, str):
                         commands_run.append(cmd_val)
                 if tname in {"apply_patch", "write_file"} and res.ok and isinstance(res.data, dict):
+                    edited_paths: list[str] = []
                     for f in res.data.get("changed_files", []):
-                        if str(f) not in touched_files:
-                            touched_files.append(str(f))
-                    if res.data.get("path") and str(res.data["path"]) not in touched_files:
-                        touched_files.append(str(res.data["path"]))
+                        fs = str(f)
+                        edited_paths.append(fs)
+                        if fs not in touched_files:
+                            touched_files.append(fs)
+                    if res.data.get("path"):
+                        ps = str(res.data["path"])
+                        if ps not in edited_paths:
+                            edited_paths.append(ps)
+                        if ps not in touched_files:
+                            touched_files.append(ps)
+                    if tname == "apply_patch" and isinstance(targs.get("unified_diff"), str):
+                        self._audit.patch_applied(
+                            files=edited_paths,
+                            ok=True,
+                            detail=action.summary,
+                        )
+                    syn_err = check_python_syntax(tool_ctx.jail.repo_root, edited_paths)
+                    if syn_err:
+                        history_entries.append(f"SYNTAX CHECK WARNING: {syn_err}")
                 snippet = (
                     json.dumps(res.data, default=str)[:800] if res.ok else (res.error or "error")
                 )

@@ -8,11 +8,28 @@ from typing import Any
 
 from forge.errors import PolicyError
 from forge.logging import get_logger
-from forge.safety.path_policy import assert_read_allowed
+from forge.safety.path_policy import assert_read_allowed, is_sensitive_read_path
 from forge.tools.base import Tool, ToolContext, truncate_text
 from forge.types import RunMode, ToolMeta, ToolResult
 
 _logger = get_logger("git")
+_MAX_DIFF_BYTES = 512_000
+
+
+def _filter_sensitive_diff(diff_text: str) -> str:
+    """Drop unified diff sections targeting sensitive read paths."""
+    if not diff_text:
+        return ""
+    kept: list[str] = []
+    skip_section = False
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            parts = line.strip().split()
+            paths = [p[2:] if p.startswith(("a/", "b/")) else p for p in parts[2:]]
+            skip_section = any(is_sensitive_read_path(p) for p in paths)
+        if not skip_section:
+            kept.append(line)
+    return "".join(kept)
 
 
 def _run_git(
@@ -55,27 +72,105 @@ def get_git_status_text(repo_root: Path) -> str:
     return proc.stdout.strip()
 
 
-def get_git_diff_text(repo_root: Path, *, path: str | None = None, staged: bool = False) -> str:
-    args = ["diff"]
+def get_git_diff_text(
+    repo_root: Path,
+    *,
+    path: str | None = None,
+    staged: bool = False,
+    max_bytes: int = _MAX_DIFF_BYTES,
+) -> str:
+    import threading
+
+    args = ["git", "diff"]
     if staged:
         args.append("--staged")
     if path:
         args.extend(["--", path])
-    proc = _run_git(repo_root, args)
-    if proc.returncode != 0:
-        err = proc.stderr.strip()
-        return f"(git diff unavailable: {err})" if err else ""
-    return proc.stdout.strip()
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False,
+        )
+    except OSError as exc:
+        return f"(git diff unavailable: {exc})"
+    chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    total = 0
+    err_total = 0
+    assert proc.stdout is not None and proc.stderr is not None
+
+    def _drain_stderr() -> None:
+        nonlocal err_total
+        assert proc.stderr is not None
+        try:
+            while True:
+                data = proc.stderr.read(8192)
+                if not data:
+                    break
+                if err_total < 8192:
+                    err_chunks.append(data[: 8192 - err_total])
+                    err_total += len(data)
+        except OSError:
+            return
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+    try:
+        while total < max_bytes:
+            chunk = proc.stdout.read(min(32_768, max_bytes - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total >= max_bytes:
+            proc.terminate()
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        err_thread.join(timeout=2.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        proc.stdout.close()
+        if not err_thread.is_alive():
+            proc.stderr.close()
+    if proc.returncode not in (0, None) and total < max_bytes:
+        err = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+        if err:
+            _logger.warning("git diff failed (exit %s): %s", proc.returncode, err[:240])
+            return f"(git diff unavailable: {err})"
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    if not path:
+        text = _filter_sensitive_diff(text)
+    return text.strip()
 
 
 def get_changed_files(repo_root: Path) -> list[str]:
-    proc = _run_git(repo_root, ["status", "--porcelain"])
+    proc = _run_git(repo_root, ["status", "--porcelain", "-z"])
     if proc.returncode != 0:
         return []
+    entries = proc.stdout.split("\0")
     files: list[str] = []
-    for line in proc.stdout.splitlines():
-        if len(line) >= 4:
-            files.append(line[3:].strip())
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        status = entry[:2]
+        path = entry[3:]
+        if ("R" in status or "C" in status) and i < len(entries):
+            # In `-z` porcelain format, the destination path precedes the source path.
+            i += 1
+        if path:
+            files.append(path)
     return files
 
 
@@ -203,7 +298,14 @@ def get_git_restore_paths(repo_root: Path, paths: list[str]) -> tuple[list[str],
     safe_arg = f"safe.directory={repo_root.resolve().as_posix()}"
     for raw in paths:
         rel = raw.replace("\\", "/").strip()
-        if not rel or rel.startswith("/") or ".." in rel.split("/") or is_protected_write_path(rel):
+        blocked, _ = is_protected_write_path(rel)
+        if (
+            not rel
+            or rel.startswith("/")
+            or Path(rel).is_absolute()
+            or ".." in rel.split("/")
+            or blocked
+        ):
             skipped.append(rel or raw)
             continue
         proc = _run_git(repo_root, ["-c", safe_arg, "restore", "--", rel])

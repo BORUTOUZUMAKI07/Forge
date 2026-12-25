@@ -909,6 +909,7 @@ class AgentRunner:
                             ),
                         ),
                     ]
+                    parse_retries = 0
                     for _ in range(5):
                         messages = (
                             native_messages
@@ -936,11 +937,32 @@ class AgentRunner:
                                     fast=False,
                                     max_tokens=self.config.max_completion_tokens,
                                 )
+                            except ProviderError as exc:
+                                if exc.error_kind != "malformed_tool_call":
+                                    raise
+                                use_native = False
+                                plain_messages = [
+                                    Message(role="system", content=SYSTEM_PROMPT),
+                                    Message(
+                                        role="user",
+                                        content=(
+                                            f"{EDIT_INSTRUCTIONS}\n\n"
+                                            f"{compacted}\n\n"
+                                            f"REPOSITORY CONTEXT:\n{context_bundle.rendered_text[:40000]}"
+                                        ),
+                                    ),
+                                ]
+                                resp = gateway.complete_stream(
+                                    plain_messages,
+                                    on_delta=self.callbacks.on_token,
+                                    fast=False,
+                                    max_tokens=self.config.max_completion_tokens,
+                                )
+                                native_calls = []
                             except (
                                 BudgetExceededError,
                                 ConfigError,
                                 PolicyError,
-                                ProviderError,
                                 KeyboardInterrupt,
                                 _CancelledRun,
                             ):
@@ -1003,6 +1025,17 @@ class AgentRunner:
                             except ValueError as exc:
                                 latest_error = str(exc)
                                 history_entries.append(f"EDIT PARSE ERROR: {latest_error}")
+                                if parse_retries < 1:
+                                    parse_retries += 1
+                                    compacted = make_compacted()
+                                    guard.consume_step()
+                                    continue
+                                final_status = VerdictStatus.FAILED
+                                final_reason = (
+                                    f"Could not parse valid edit action JSON: {latest_error}"
+                                )
+                                transition(AgentState.FAILED, final_reason)
+                                moved_to_verify = True
                                 break
 
                         touched_before = len(touched_files)
@@ -1033,9 +1066,11 @@ class AgentRunner:
                             transition(AgentState.FAILED, final_reason)
                             moved_to_verify = True
                             break
+                        all_batch_ok = all(cres.ok for _, _, cres in outcome.tool_results)
                         if outcome.proceed_to_verify or (
                             native_calls_used
                             and not outcome.error
+                            and all_batch_ok
                             and len(touched_files) > touched_before
                         ):
                             transition(
@@ -1126,11 +1161,12 @@ class AgentRunner:
                     step_idx += 1
                     started = utc_now_iso()
                     guard.consume_step()
-                    guard.consume_repair()
-                    self._save_budget(guard)
 
+                    import re as _re
+
+                    norm_err = _re.sub(r"\b\d+(?:\.\d+)?s\b", "<T>s", latest_error.strip())
                     err_fp = hashlib.sha256(
-                        latest_error.strip()[-500:].encode("utf-8", errors="replace")
+                        norm_err[-1500:].encode("utf-8", errors="replace")
                     ).hexdigest()[:12]
                     if err_fp == last_error_fp:
                         same_error_count += 1
@@ -1144,6 +1180,9 @@ class AgentRunner:
                         )
                         transition(AgentState.FAILED, final_reason)
                         continue
+
+                    guard.consume_repair()
+                    self._save_budget(guard)
 
                     diff_now = get_git_diff_text(self.repo_root)
                     refreshed_ctx = self.assembler.assemble(

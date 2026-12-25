@@ -227,6 +227,12 @@ def apply_unified_diff_atomic(
         raise PatchError(f"Patch contains too many hunks ({total_hunks} > {MAX_PATCH_HUNKS}).")
 
     # Phase 1: validate and compute ALL target outputs in memory before touching disk.
+    import os
+
+    from forge.store.lock import atomic_write_bytes
+
+    max_target_bytes = 5 * 1024 * 1024
+    seen_targets: set[str] = set()
     staged_writes: list[tuple[Path, str, str, bool]] = []  # (abs_path, rel, new_content, delete)
 
     for fp in file_patches:
@@ -235,6 +241,12 @@ def apply_unified_diff_atomic(
             raise PatchError("Patch contains invalid target path.")
         abs_target = jail.resolve(rel_target, must_exist=False)
         rel_norm = jail.relative(abs_target)
+        dup_key = os.path.normcase(rel_norm) if os.name == "nt" else rel_norm
+        if dup_key in seen_targets:
+            raise PatchError(
+                f"Patch contains duplicate entries targeting the same file: {rel_norm}"
+            )
+        seen_targets.add(dup_key)
         assert_write_allowed(rel_norm, allow_lockfiles=allow_lockfiles)
 
         if fp.is_new_file:
@@ -246,17 +258,29 @@ def apply_unified_diff_atomic(
         elif fp.is_delete_file:
             if not abs_target.is_file():
                 raise PatchError(f"Cannot delete {rel_norm}: file does not exist.")
+            if abs_target.stat().st_size > max_target_bytes:
+                raise PatchError(
+                    f"Target file exceeds max patch size ({max_target_bytes} bytes): {rel_norm}"
+                )
             raw_bytes = abs_target.read_bytes()
             if b"\x00" in raw_bytes[:4096]:
                 raise PatchError(f"Cannot delete binary file via patch: {rel_norm}")
-            original = raw_bytes.decode("utf-8", errors="strict")
-            orig_lines = original.replace("\r\n", "\n").splitlines()
+            has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+            original = raw_bytes.decode("utf-8-sig" if has_bom else "utf-8", errors="strict")
+            norm_orig = original.replace("\r\n", "\n")
+            if norm_orig.endswith("\n"):
+                norm_orig = norm_orig[:-1]
+            orig_lines = norm_orig.split("\n") if norm_orig else []
             # Verify deletion context matches.
             _apply_hunks(orig_lines, fp.hunks, rel_norm)
             staged_writes.append((abs_target, rel_norm, "", True))
         else:
             if not abs_target.is_file():
                 raise PatchError(f"Cannot patch {rel_norm}: file does not exist.")
+            if abs_target.stat().st_size > max_target_bytes:
+                raise PatchError(
+                    f"Target file exceeds max patch size ({max_target_bytes} bytes): {rel_norm}"
+                )
             raw_bytes = abs_target.read_bytes()
             if b"\x00" in raw_bytes[:4096]:
                 raise PatchError(f"Cannot patch binary file: {rel_norm}")
@@ -264,7 +288,12 @@ def apply_unified_diff_atomic(
             original = raw_bytes.decode("utf-8-sig" if has_bom else "utf-8", errors="strict")
             uses_crlf = "\r\n" in original
             has_trailing_newline = original.endswith("\n")
-            orig_lines = original.replace("\r\n", "\n").splitlines()
+            norm_orig = original.replace("\r\n", "\n")
+            if norm_orig.endswith("\n"):
+                norm_orig = norm_orig[:-1]
+            orig_lines = norm_orig.split("\n") if norm_orig or original.endswith("\n") else []
+            if original == "":
+                orig_lines = []
             new_lines = _apply_hunks(orig_lines, fp.hunks, rel_norm)
             eol = "\r\n" if uses_crlf else "\n"
             new_content = eol.join(new_lines)
@@ -288,7 +317,7 @@ def apply_unified_diff_atomic(
                 abs_target.unlink()
             else:
                 abs_target.parent.mkdir(parents=True, exist_ok=True)
-                abs_target.write_bytes(new_content.encode("utf-8"))
+                atomic_write_bytes(abs_target, new_content.encode("utf-8"))
             changed_files.append(rel_norm)
     except OSError as exc:
         for abs_target, prev_bytes in reversed(backups):
@@ -297,7 +326,7 @@ def apply_unified_diff_atomic(
                     if abs_target.exists():
                         abs_target.unlink()
                 else:
-                    abs_target.write_bytes(prev_bytes)
+                    atomic_write_bytes(abs_target, prev_bytes)
             except OSError:
                 pass
         raise PatchError(f"I/O failure applying patch (rolled back): {exc}") from exc

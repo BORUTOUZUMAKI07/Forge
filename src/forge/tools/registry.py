@@ -51,7 +51,7 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             return ToolResult(ok=False, error=f"Unknown tool: {name}")
-        safe_args = args or {}
+        safe_args = {} if args is None else args
         if not isinstance(safe_args, dict):
             return ToolResult(ok=False, error=f"Tool '{name}' arguments must be a JSON object.")
         schema = tool.input_schema()

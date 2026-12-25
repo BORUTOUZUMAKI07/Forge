@@ -188,7 +188,7 @@ class ModelGateway:
             return
         status = exc.status_code
         kind = exc.error_kind
-        if status == 429:
+        if status == 429 and (retries_exhausted or kind == "quota"):
             advertised = exc.retry_after_seconds
             seconds = (
                 min(max(advertised, 5.0), 3600.0)
@@ -277,7 +277,13 @@ class ModelGateway:
     ) -> tuple[ModelResponse, list[ToolCall]]:
         """Route a native tool-calling request across tool-capable providers (streaming when on_delta is set)."""
         safe_messages = redact_messages(messages)
-        est_prompt = sum(count_tokens_estimate(m.content) for m in safe_messages)
+        import json as _json
+
+        est_prompt = sum(
+            count_tokens_estimate(m.content)
+            + (count_tokens_estimate(_json.dumps(m.tool_calls)) if m.tool_calls else 0)
+            for m in safe_messages
+        ) + (count_tokens_estimate(_json.dumps(tool_specs)) if tool_specs else 0)
 
         if self.budget_guard is not None:
             self.budget_guard.check_before_model_call(estimated_prompt_tokens=est_prompt)
@@ -305,9 +311,8 @@ class ModelGateway:
         for idx, provider in enumerate(candidates):
             chosen_model = self._resolve_model(provider, model, fast=fast, is_primary=(idx == 0))
             if self.cooldown is not None:
-                remaining = self.cooldown.remaining(provider.name, chosen_model)
+                remaining, reason = self.cooldown.status(provider.name, chosen_model)
                 if remaining > 0:
-                    reason = self.cooldown.reason(provider.name, chosen_model)
                     errors.append(
                         f"{provider.name}({chosen_model}): provider unavailable, "
                         f"cooldown {remaining:.0f}s" + (f" ({reason})" if reason else "")
@@ -361,6 +366,8 @@ class ModelGateway:
                             max_tokens=max_tokens,
                             timeout_seconds=timeout,
                         )
+                    if self.cooldown is not None:
+                        self.cooldown.clear(provider.name, chosen_model)
                     if self.budget_guard is not None:
                         self.budget_guard.record_model_response(response)
                     return response, tool_calls
@@ -402,7 +409,13 @@ class ModelGateway:
         stream: bool,
     ) -> ModelResponse:
         safe_messages = redact_messages(messages)
-        est_prompt = sum(count_tokens_estimate(m.content) for m in safe_messages)
+        import json as _json
+
+        est_prompt = sum(
+            count_tokens_estimate(m.content)
+            + (count_tokens_estimate(_json.dumps(m.tool_calls)) if m.tool_calls else 0)
+            for m in safe_messages
+        )
 
         # Mandatory budget choke point before EVERY model call.
         if self.budget_guard is not None:
@@ -423,9 +436,8 @@ class ModelGateway:
         for idx, provider in enumerate(candidates):
             chosen_model = self._resolve_model(provider, model, fast=fast, is_primary=(idx == 0))
             if self.cooldown is not None:
-                remaining = self.cooldown.remaining(provider.name, chosen_model)
+                remaining, reason = self.cooldown.status(provider.name, chosen_model)
                 if remaining > 0:
-                    reason = self.cooldown.reason(provider.name, chosen_model)
                     errors.append(
                         f"{provider.name}({chosen_model}): provider unavailable, "
                         f"cooldown {remaining:.0f}s" + (f" ({reason})" if reason else "")
@@ -479,6 +491,8 @@ class ModelGateway:
                             max_tokens=max_tokens,
                             timeout_seconds=timeout,
                         )
+                    if self.cooldown is not None:
+                        self.cooldown.clear(provider.name, chosen_model)
                     if self.budget_guard is not None:
                         self.budget_guard.record_model_response(response)
                     if self.cache is not None:

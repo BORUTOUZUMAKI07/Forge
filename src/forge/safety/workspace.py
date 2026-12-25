@@ -8,21 +8,29 @@ from pathlib import Path
 from forge.errors import WorkspaceEscapeError
 
 
+def _strip_win_extended_prefix(path: Path) -> Path:
+    """Normalize Windows extended-length drive paths (`\\\\?\\C:\\...`) to regular drive paths."""
+    raw = str(path)
+    if raw.startswith("\\\\?\\") and len(raw) >= 6 and raw[5] == ":":
+        return Path(raw[4:])
+    return path
+
+
 class WorkspaceJail:
     """Resolves paths strictly inside repo_root (plus any explicit allowed extra paths)."""
 
     def __init__(self, repo_root: Path, *, allow_paths: Iterable[Path] | None = None) -> None:
-        self.repo_root = repo_root.resolve()
+        self.repo_root = _strip_win_extended_prefix(repo_root.resolve())
         self.allowed_roots: list[Path] = [self.repo_root]
         if allow_paths:
             for p in allow_paths:
-                resolved = p.resolve()
+                resolved = _strip_win_extended_prefix(p.resolve())
                 if resolved not in self.allowed_roots:
                     self.allowed_roots.append(resolved)
 
     def _is_within(self, candidate: Path, root: Path) -> bool:
         try:
-            candidate.relative_to(root)
+            _strip_win_extended_prefix(candidate).relative_to(_strip_win_extended_prefix(root))
             return True
         except ValueError:
             return False
@@ -38,7 +46,7 @@ class WorkspaceJail:
             candidate = self.repo_root / candidate
 
         # Also check symlink target for existing leaf / parent symlinks.
-        resolved = candidate.resolve(strict=must_exist)
+        resolved = _strip_win_extended_prefix(candidate.resolve(strict=must_exist))
         if not any(self._is_within(resolved, root) for root in self.allowed_roots):
             raise WorkspaceEscapeError(
                 f"Path escapes workspace root: {raw_path}",
@@ -48,7 +56,7 @@ class WorkspaceJail:
 
     def relative(self, path: Path) -> str:
         """Return POSIX-style relative path inside repo_root."""
-        resolved = path.resolve()
+        resolved = _strip_win_extended_prefix(path.resolve())
         try:
             return resolved.relative_to(self.repo_root).as_posix()
         except ValueError as exc:

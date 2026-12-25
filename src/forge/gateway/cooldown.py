@@ -33,33 +33,50 @@ class ProviderCooldown:
         key = (provider.lower(), model or None)
         until = self._clock() + seconds
         with self._lock:
-            self._until[key] = max(self._until.get(key, 0.0), until)
-            if reason:
-                self._reasons[key] = reason
+            old_until = self._until.get(key, 0.0)
+            if until >= old_until:
+                self._until[key] = until
+                if reason:
+                    self._reasons[key] = reason
 
-    def remaining(self, provider: str, model: str | None = None) -> float:
-        """Return the longest remaining cooldown in seconds (0.0 if available)."""
+    def clear(self, provider: str, model: str | None = None) -> None:
+        """Clear cooldown after a successful call (prevents recovered retries poisoning next step)."""
+        name = provider.lower()
+        with self._lock:
+            self._until.pop((name, model or None), None)
+            self._reasons.pop((name, model or None), None)
+            self._until.pop((name, None), None)
+            self._reasons.pop((name, None), None)
+
+    def status(self, provider: str, model: str | None = None) -> tuple[float, str]:
+        """Atomically return `(remaining_seconds, reason)` for the active cooldown, if any."""
         now = self._clock()
         name = provider.lower()
         with self._lock:
-            keys = ((name, model), (name, None))
-            remaining = max((self._until.get(k, 0.0) - now for k in keys), default=0.0)
+            best_rem = 0.0
+            best_reason = ""
+            for key in ((name, model), (name, None)):
+                rem = self._until.get(key, 0.0) - now
+                if rem > best_rem:
+                    best_rem = rem
+                    best_reason = self._reasons.get(key, "")
             for key in list(self._until):
                 if self._until[key] <= now:
                     self._until.pop(key, None)
                     self._reasons.pop(key, None)
-            return max(0.0, remaining)
+            return max(0.0, best_rem), best_reason if best_rem > 0.0 else ""
+
+    def remaining(self, provider: str, model: str | None = None) -> float:
+        """Return the longest remaining cooldown in seconds (0.0 if available)."""
+        rem, _ = self.status(provider, model)
+        return rem
 
     def is_cooling(self, provider: str, model: str | None = None) -> bool:
         return self.remaining(provider, model) > 0.0
 
     def reason(self, provider: str, model: str | None = None) -> str:
-        name = provider.lower()
-        with self._lock:
-            for key in ((name, model), (name, None)):
-                if key in self._reasons:
-                    return self._reasons[key]
-        return ""
+        _, msg = self.status(provider, model)
+        return msg
 
     def snapshot(self) -> dict[str, float]:
         """Return a non-secret view of active cooldowns for diagnostics."""

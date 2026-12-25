@@ -9,7 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from forge.store.lock import atomic_write_text
+from forge.safety.path_policy import _clean_segment, is_protected_write_path, is_sensitive_read_path
+from forge.store.lock import FileLock, atomic_write_text
 
 PermissionEffect = Literal["allow", "ask", "deny"]
 PermissionAction = Literal[
@@ -209,9 +210,16 @@ class PermissionEngine:
                     rule = PermissionRule.model_validate(
                         {**entry, "source": f"project:{path.name}"}
                     )
-                    # Do not trust repo-local permissions.json to auto-allow shell commands;
-                    # deny/ask rules from project config remain enforced.
-                    if rule.action in {"shell", "*"} and rule.effect == "allow":
+                    # Do not trust repo-local permissions.json to auto-allow shell commands
+                    # or blanket wildcard external-effect actions (`mcp`/`webfetch`/`websearch` with `*`).
+                    # Scoped MCP grants (e.g. `local:*`) and deny/ask rules remain honored.
+                    if rule.effect == "allow" and (
+                        rule.action in {"shell", "*"}
+                        or (
+                            rule.action in {"mcp", "webfetch", "websearch"}
+                            and rule.pattern.strip() in {"*", "**", "*:*"}
+                        )
+                    ):
                         continue
                     self._rules.append(rule)
                 except Exception:
@@ -219,7 +227,13 @@ class PermissionEngine:
 
     def remember_for_session(self, action: str, resource: str) -> None:
         """Remember an approved (action, resource) pair for the current session only."""
-        self._session_allows.add((action.lower().strip(), self._normalize_resource(resource)))
+        act = action.lower().strip()
+        norm = self._normalize_resource(
+            resource,
+            is_shell=(act == "shell"),
+            is_path=(act in {"read", "write", "edit"}),
+        )
+        self._session_allows.add((act, norm))
 
     def remember_in_project(
         self, action: str, pattern: str, *, reason: str = "user approved"
@@ -235,38 +249,47 @@ class PermissionEngine:
         self._rules.append(rule)
         if self.project_rules_path is None:
             return
-        existing: list[dict[str, str]] = []
-        if self.project_rules_path.is_file():
-            try:
-                loaded = json.loads(self.project_rules_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and isinstance(loaded.get("rules"), list):
-                    existing = loaded["rules"]
-            except (OSError, json.JSONDecodeError):
-                existing = []
-        existing.append(
-            {
-                "action": rule.action,
-                "pattern": rule.pattern,
-                "effect": rule.effect,
-                "reason": rule.reason,
-            }
-        )
-        atomic_write_text(self.project_rules_path, json.dumps({"rules": existing}, indent=2))
+        if rule.action in {"shell", "*"}:
+            return
+        lock_path = self.project_rules_path.parent / ".permissions.lock"
+        with FileLock(lock_path, timeout_seconds=5.0):
+            existing: list[dict[str, str]] = []
+            if self.project_rules_path.is_file():
+                try:
+                    loaded = json.loads(self.project_rules_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("rules"), list):
+                        existing = loaded["rules"]
+                except (OSError, json.JSONDecodeError):
+                    existing = []
+            existing.append(
+                {
+                    "action": rule.action,
+                    "pattern": rule.pattern,
+                    "effect": rule.effect,
+                    "reason": rule.reason,
+                }
+            )
+            atomic_write_text(self.project_rules_path, json.dumps({"rules": existing}, indent=2))
 
     @staticmethod
-    def _normalize_resource(resource: str) -> str:
+    def _normalize_resource(resource: str, *, is_shell: bool = False, is_path: bool = True) -> str:
         import posixpath
 
         raw = resource.replace("\\", "/").strip()
         if not raw:
             return ""
-        # Preserve shell command strings as-is (only collapse whitespace edges).
-        if " " in raw or "\t" in raw or "\n" in raw or "\r" in raw:
+        if is_shell:
+            return raw
+        if not is_path:
             return raw
         norm = posixpath.normpath(raw)
         while norm.startswith("./"):
             norm = norm[2:]
-        return norm.lstrip("/") if norm != "." else ""
+        norm = norm.lstrip("/")
+        if norm in {"", "."}:
+            return ""
+        cleaned_parts = [_clean_segment(part) for part in norm.split("/") if part]
+        return "/".join(p for p in cleaned_parts if p)
 
     def evaluate(
         self, action: str, resource: str, *, default_effect: PermissionEffect = "allow"
@@ -277,12 +300,31 @@ class PermissionEngine:
         builtin deny globs; explicit project/extra deny rules always win.
         """
         act = action.lower().strip()
-        res = (
-            resource.replace("\\", "/").strip()
-            if act == "shell"
-            else self._normalize_resource(resource)
-        )
+        is_path = act in {"read", "write", "edit"}
+        res = self._normalize_resource(resource, is_shell=(act == "shell"), is_path=is_path)
         res_low = res.lower()
+
+        # Delegate baseline sensitive-read and protected-write checks to path_policy.
+        if act == "read" and res and is_sensitive_read_path(res):
+            return PermissionDecision(
+                effect="deny",
+                action=act,
+                resource=res,
+                rule_source="builtin:path-policy",
+                reason=f"Reading sensitive path '{res}' is denied by policy",
+            )
+        if act in {"write", "edit"} and res:
+            is_todos = res_low == f"{self.forge_dir.lower()}/todos.json"
+            if not is_todos:
+                blocked, reason = is_protected_write_path(res)
+                if blocked:
+                    return PermissionDecision(
+                        effect="deny",
+                        action=act,
+                        resource=res,
+                        rule_source="builtin:path-policy",
+                        reason=reason or f"Modifying protected path '{res}' is denied by policy",
+                    )
 
         builtin_exact_allow: PermissionRule | None = None
         matched: list[PermissionRule] = []
@@ -292,13 +334,16 @@ class PermissionEngine:
             pat = rule.pattern.replace("\\", "/").strip()
             pat_low = pat.lower()
             if act != "shell":
-                pat_low = self._normalize_resource(pat).lower() or pat_low
+                pat_low = self._normalize_resource(pat, is_path=is_path).lower() or pat_low
             is_exact = pat_low == res_low
             if is_exact and rule.effect == "allow" and rule.source.startswith("builtin:"):
                 builtin_exact_allow = rule
             elif fnmatch.fnmatch(res_low, pat_low) or (
                 act != "shell"
-                and (res_low == pat_low.rstrip("/*") or fnmatch.fnmatch(res_low, f"*/{pat_low}"))
+                and (
+                    res_low == pat_low.removesuffix("/*")
+                    or fnmatch.fnmatch(res_low, f"*/{pat_low}")
+                )
             ):
                 matched.append(rule)
 

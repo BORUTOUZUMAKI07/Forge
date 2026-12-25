@@ -293,7 +293,7 @@ class GeminiProvider(ModelProvider):
         try:
             resp = client.get(
                 f"{self._base_url}/models",
-                params={"key": self._api_key},
+                headers={"x-goog-api-key": self._api_key},
                 timeout=timeout_seconds,
             )
             if resp.status_code == 200:
