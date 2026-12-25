@@ -24,7 +24,7 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 class OpenRouterProvider(ModelProvider):
     name = "openrouter"
-    default_model = "nvidia/nemotron-3-ultra-550b-a55b:free"
+    default_model = "nvidia/nemotron-3.5-lightning:free"
     fast_model = "nvidia/nemotron-3.5-lightning:free"
 
     def __init__(
