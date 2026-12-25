@@ -36,29 +36,60 @@ _IGNORED_DIRS: frozenset[str] = frozenset(
 _INDEX_SCHEMA_VERSION = "1"
 _MAX_FILE_BYTES = 512_000
 DEFAULT_MAX_INDEX_FILES = 10_000
+DEFAULT_MAX_REFS_PER_FILE = 2_000
 _MAX_CHUNK_CHARS = 800
+_PY_NOISE_REFS: frozenset[str] = frozenset(
+    {
+        "self",
+        "cls",
+        "None",
+        "True",
+        "False",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "dict",
+        "list",
+        "set",
+        "tuple",
+        "object",
+        "type",
+        "Any",
+        "Optional",
+        "Union",
+        "List",
+        "Dict",
+        "Set",
+        "Tuple",
+        "Callable",
+        "Sequence",
+        "Mapping",
+        "Iterable",
+        "Iterator",
+        "len",
+        "range",
+        "isinstance",
+        "issubclass",
+        "getattr",
+        "setattr",
+        "hasattr",
+        "super",
+        "print",
+        "Exception",
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "RuntimeError",
+        "AttributeError",
+        "NotImplementedError",
+    }
+)
 _TEXT_EXTS: frozenset[str] = frozenset(
     {
         ".py",
-        ".js",
-        ".jsx",
-        ".ts",
-        ".tsx",
-        ".go",
-        ".rs",
-        ".java",
-        ".kt",
-        ".c",
-        ".h",
-        ".cc",
-        ".cpp",
-        ".hpp",
-        ".rb",
-        ".php",
-        ".cs",
-        ".swift",
-        ".ex",
-        ".exs",
+        *POLYGLOT_EXTS,
         ".sh",
         ".sql",
         ".md",
@@ -72,100 +103,6 @@ _TEXT_EXTS: frozenset[str] = frozenset(
         ".rst",
     }
 )
-_GENERIC_SYMBOL_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
-    ".js": (
-        ("class", re.compile(r"^\s*(?:export\s+)?class\s+([A-Za-z_$][\w$]*)")),
-        (
-            "function",
-            re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\("),
-        ),
-    ),
-    ".go": (
-        ("class", re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b")),
-        ("function", re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(")),
-    ),
-    ".rs": (
-        (
-            "class",
-            re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)"),
-        ),
-        (
-            "function",
-            re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*[<(]"),
-        ),
-    ),
-    ".java": (
-        (
-            "class",
-            re.compile(
-                r"^\s*(?:public|private|protected)?\s*(?:abstract|final|static)?\s*(?:class|interface|enum|record)\s+([A-Za-z_]\w*)"
-            ),
-        ),
-    ),
-    ".kt": (
-        (
-            "class",
-            re.compile(
-                r"^\s*(?:data\s+|sealed\s+|open\s+)?(?:class|interface|object)\s+([A-Za-z_]\w*)"
-            ),
-        ),
-        ("function", re.compile(r"^\s*(?:suspend\s+)?fun\s+([A-Za-z_]\w*)\s*[<(]")),
-    ),
-    ".cs": (
-        (
-            "class",
-            re.compile(
-                r"^\s*(?:public|internal|private|protected)?\s*(?:abstract|sealed|static|partial)?\s*(?:class|interface|struct|record|enum)\s+([A-Za-z_]\w*)"
-            ),
-        ),
-    ),
-    ".rb": (
-        ("class", re.compile(r"^\s*(?:class|module)\s+([A-Za-z_][\w:]*)")),
-        ("function", re.compile(r"^\s*def\s+(?:self\.)?([A-Za-z_]\w*[!?=]?)")),
-    ),
-    ".php": (
-        (
-            "class",
-            re.compile(
-                r"^\s*(?:final\s+|abstract\s+)?(?:class|interface|trait|enum)\s+([A-Za-z_]\w*)"
-            ),
-        ),
-        (
-            "function",
-            re.compile(
-                r"^\s*(?:public|private|protected|static|\s)*function\s+([A-Za-z_]\w*)\s*\("
-            ),
-        ),
-    ),
-    ".swift": (
-        (
-            "class",
-            re.compile(
-                r"^\s*(?:public|internal|private|fileprivate|final|\s)*(?:class|struct|enum|protocol|actor)\s+([A-Za-z_]\w*)"
-            ),
-        ),
-        (
-            "function",
-            re.compile(
-                r"^\s*(?:public|internal|private|fileprivate|static|\s)*func\s+([A-Za-z_]\w*)\s*[<(]"
-            ),
-        ),
-    ),
-    ".ex": (
-        ("class", re.compile(r"^\s*defmodule\s+([A-Za-z_][\w.]*)")),
-        ("function", re.compile(r"^\s*defp?\s+([A-Za-z_]\w*[!?]?)")),
-    ),
-    ".cpp": (("class", re.compile(r"^\s*(?:class|struct)\s+([A-Za-z_]\w*)\s*(?:[:{]|final\b)")),),
-}
-_GENERIC_SYMBOL_PATTERNS[".exs"] = _GENERIC_SYMBOL_PATTERNS[".ex"]
-_GENERIC_SYMBOL_PATTERNS[".hpp"] = _GENERIC_SYMBOL_PATTERNS[".cpp"]
-_GENERIC_SYMBOL_PATTERNS[".cc"] = _GENERIC_SYMBOL_PATTERNS[".cpp"]
-_GENERIC_SYMBOL_PATTERNS[".jsx"] = _GENERIC_SYMBOL_PATTERNS[".js"]
-_GENERIC_SYMBOL_PATTERNS[".ts"] = (
-    *_GENERIC_SYMBOL_PATTERNS[".js"],
-    ("class", re.compile(r"^\s*(?:export\s+)?(?:interface|type)\s+([A-Za-z_$][\w$]*)\b")),
-)
-_GENERIC_SYMBOL_PATTERNS[".tsx"] = _GENERIC_SYMBOL_PATTERNS[".ts"]
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}")
 
 
@@ -216,24 +153,6 @@ def _is_gitignored(rel_path: str, *, is_dir: bool, rules: list[tuple[bool, bool,
             continue
         ignored = not negated
     return ignored
-
-
-def _extract_generic_symbols(
-    rel_path: str, suffix: str, source: str
-) -> list[tuple[str, str, str, str, int, int, str, str]]:
-    """Lightweight regex declaration extractor for JS/TS/Go/Rust (pure Python)."""
-    patterns = _GENERIC_SYMBOL_PATTERNS.get(suffix.lower())
-    if not patterns:
-        return []
-    out: list[tuple[str, str, str, str, int, int, str, str]] = []
-    for lineno, line in enumerate(source.splitlines(), start=1):
-        for kind, rx in patterns:
-            m = rx.match(line)
-            if m:
-                name = m.group(1)
-                out.append((rel_path, name, name, kind, lineno, lineno, line.strip()[:160], ""))
-                break
-    return out
 
 
 _BASE_SCHEMA_SQL = """
@@ -340,7 +259,10 @@ def _callee_name(func: ast.expr) -> str | None:
 
 
 def _extract_python_facts(
-    rel_path: str, source: str
+    rel_path: str,
+    source: str,
+    *,
+    max_refs: int = DEFAULT_MAX_REFS_PER_FILE,
 ) -> tuple[
     list[tuple[str, str, str, str, int, int, str, str]],
     list[tuple[str, str, str, int]],
@@ -348,11 +270,12 @@ def _extract_python_facts(
     list[tuple[str, str, int, int]],
     list[tuple[str, str, int, str]],
 ]:
-    """Parse one Python source file into symbols, imports, call edges, refs, and chunks."""
+    """Parse one Python source file into symbols, imports, call edges, capped refs, and chunks."""
     symbols: list[tuple[str, str, str, str, int, int, str, str]] = []
     imports: list[tuple[str, str, str, int]] = []
     edges: list[tuple[str, str, str, int]] = []
     refs: list[tuple[str, str, int, int]] = []
+    seen_refs: set[tuple[str, int]] = set()
     chunks: list[tuple[str, str, int, str]] = []
 
     try:
@@ -407,9 +330,19 @@ def _extract_python_facts(
             if callee:
                 edges.append((rel_path, caller, callee, node.lineno))
         elif isinstance(node, ast.Name):
-            refs.append((rel_path, node.id, node.lineno, node.col_offset))
+            name = node.id
+            if len(refs) < max_refs and len(name) >= 2 and name not in _PY_NOISE_REFS:
+                key = (name, node.lineno)
+                if key not in seen_refs:
+                    seen_refs.add(key)
+                    refs.append((rel_path, name, node.lineno, node.col_offset))
         elif isinstance(node, ast.Attribute):
-            refs.append((rel_path, node.attr, node.lineno, node.col_offset))
+            name = node.attr
+            if len(refs) < max_refs and len(name) >= 2 and name not in _PY_NOISE_REFS:
+                key = (name, node.lineno)
+                if key not in seen_refs:
+                    seen_refs.add(key)
+                    refs.append((rel_path, name, node.lineno, node.col_offset))
 
         for child in ast.iter_child_nodes(node):
             _visit(child, scope)
@@ -439,12 +372,14 @@ class CodeIndex:
         db_path: Path | None = None,
         max_file_bytes: int = _MAX_FILE_BYTES,
         max_files: int = DEFAULT_MAX_INDEX_FILES,
+        max_refs_per_file: int = DEFAULT_MAX_REFS_PER_FILE,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.forge_dir = forge_dir.replace("\\", "/").strip().strip("/") or ".forge"
         self.db_path = db_path or (self.repo_root / self.forge_dir / "index.db")
         self.max_file_bytes = max_file_bytes
         self.max_files = max(1, max_files)
+        self.max_refs_per_file = max(1, max_refs_per_file)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         self._conn.row_factory = sqlite3.Row
@@ -577,7 +512,9 @@ class CodeIndex:
                     (rel, st.st_mtime, st.st_size, digest),
                 )
                 if full.suffix.lower() == ".py":
-                    symbols, imports, edges, refs, chunks = _extract_python_facts(rel, text)
+                    symbols, imports, edges, refs, chunks = _extract_python_facts(
+                        rel, text, max_refs=self.max_refs_per_file
+                    )
                     if symbols:
                         self._conn.executemany(
                             """
@@ -604,7 +541,7 @@ class CodeIndex:
                 else:
                     if full.suffix.lower() in POLYGLOT_EXTS:
                         p_syms, p_imps, p_edges, p_refs = extract_polyglot_facts(
-                            rel, full.suffix, text
+                            rel, full.suffix, text, max_refs=self.max_refs_per_file
                         )
                         if p_syms:
                             self._conn.executemany(
@@ -628,16 +565,6 @@ class CodeIndex:
                             self._conn.executemany(
                                 "INSERT INTO refs (path, name, line, col) VALUES (?, ?, ?, ?)",
                                 p_refs,
-                            )
-                    else:
-                        generic_syms = _extract_generic_symbols(rel, full.suffix, text)
-                        if generic_syms:
-                            self._conn.executemany(
-                                """
-                                INSERT INTO symbols (path, name, qualname, kind, line, end_line, signature, docstring)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                generic_syms,
                             )
                     chunks = []
                     for i in range(0, min(len(text), _MAX_CHUNK_CHARS * 6), _MAX_CHUNK_CHARS):

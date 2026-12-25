@@ -226,3 +226,93 @@ def test_index_covers_multi_language_sources_and_skips_cold_delete(tmp_path: Pat
         sync2 = idx.sync()
         assert sync2["removed"] == 1
         assert idx.find_definition("DemoService") == []
+
+
+def test_polyglot_13_languages_imports_edges_scopes_and_comment_stripping() -> None:
+    java_src = (
+        "import java.util.List;\n"
+        "// class FakeComment {}\n"
+        "public class OrderService {\n"
+        "  public int processOrder(int id) {\n"
+        "    return helperCall(id);\n"
+        "  }\n"
+        "}\n"
+    )
+    syms, imps, edges, refs = extract_polyglot_facts("OrderService.java", ".java", java_src)
+    sym_names = {s[1] for s in syms}
+    assert "OrderService" in sym_names
+    assert "processOrder" in sym_names
+    assert "FakeComment" not in sym_names
+    assert any(i[1] == "java.util.List" for i in imps)
+    assert any(e[1] == "OrderService.processOrder" and e[2] == "helperCall" for e in edges)
+    assert any(r[1] == "helperCall" for r in refs)
+
+    rb_src = (
+        "require 'json'\n"
+        "# def fake_comment\n"
+        "class Worker\n"
+        "  def run_job(item)\n"
+        "    dispatch_item(item)\n"
+        "  end\n"
+        "end\n"
+    )
+    rsyms, rimps, redges, _ = extract_polyglot_facts("worker.rb", ".rb", rb_src)
+    assert {s[1] for s in rsyms} == {"Worker", "run_job"}
+    run_sym = next(s for s in rsyms if s[1] == "run_job")
+    assert run_sym[5] == 6  # end_line closed on `end`
+    assert any(i[1] == "json" for i in rimps)
+    assert any(e[1] == "Worker.run_job" and e[2] == "dispatch_item" for e in redges)
+
+    ex_src = (
+        "alias MyApp.Repo\n"
+        "# def fake_ex\n"
+        "defmodule MyApp.Handler do\n"
+        "  def handle(req) do\n"
+        "    process_req(req)\n"
+        "  end\n"
+        "end\n"
+    )
+    esyms, eimps, eedges, _ = extract_polyglot_facts("handler.ex", ".ex", ex_src)
+    assert "MyApp.Handler" in {s[1] for s in esyms}
+    assert "handle" in {s[1] for s in esyms}
+    assert "fake_ex" not in {s[1] for s in esyms}
+    assert any(i[1] == "MyApp.Repo" for i in eimps)
+    assert any(e[2] == "process_req" for e in eedges)
+
+    cpp_src = (
+        '#include "widget.hpp"\n'
+        "/* class FakeCpp {} */\n"
+        "class Widget {\n"
+        "  void draw(int x) {\n"
+        "    renderFrame(x);\n"
+        "  }\n"
+        "};\n"
+    )
+    csyms, cimps, cedges, _ = extract_polyglot_facts("widget.cpp", ".cpp", cpp_src)
+    assert "Widget" in {s[1] for s in csyms}
+    assert "FakeCpp" not in {s[1] for s in csyms}
+    assert any(i[1] == "widget.hpp" for i in cimps)
+    assert any(e[2] == "renderFrame" for e in cedges)
+
+
+def test_code_index_filters_python_noise_and_caps_refs_per_file(tmp_path: Path) -> None:
+    from forge.context.index import CodeIndex
+
+    lines = ["class Svc:", "    def run(self, cls, x, target_fn):"]
+    # Same-line repeated calls + noise builtins + >30 distinct real refs.
+    lines.append("        y = str(int(len(x))) + target_fn(self) + target_fn(cls)")
+    for i in range(40):
+        lines.append(f"        res_{i} = worker_{i}(target_fn)")
+    (tmp_path / "heavy.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with CodeIndex(tmp_path, max_refs_per_file=20) as idx:
+        idx.sync()
+        ref_rows = idx._conn.execute("SELECT name, line FROM refs").fetchall()
+        ref_names = {str(r[0]) for r in ref_rows}
+        # Noise builtins and single-char identifiers excluded.
+        assert not (ref_names & {"self", "cls", "str", "int", "len", "x", "y"})
+        # Per-file ref cap strictly respected.
+        assert len(ref_rows) == 20
+        # Real same-line duplicate deduplicated.
+        line3 = [str(r[0]) for r in ref_rows if int(r[1]) == 3]
+        assert line3.count("target_fn") == 1
