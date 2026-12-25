@@ -67,14 +67,21 @@ def build_sanitized_env(
     # project under edit rather than global Python or Forge's isolated tool venv.
     repo_bin: str | None = None
     if cwd is not None:
-        cwd_path = Path(cwd)
-        for venv_name in (".venv", "venv"):
-            venv_root = cwd_path / venv_name
-            bin_dir = venv_root / ("Scripts" if os.name == "nt" else "bin")
-            if bin_dir.is_dir():
-                repo_bin = str(bin_dir)
-                env["VIRTUAL_ENV"] = str(venv_root)
+        cur_dir = Path(cwd).resolve()
+        # Walk up from cwd (up to 8 levels) so subdirectory commands still find repo-root `.venv`.
+        for _ in range(8):
+            found = False
+            for venv_name in (".venv", "venv"):
+                venv_root = cur_dir / venv_name
+                bin_dir = venv_root / ("Scripts" if os.name == "nt" else "bin")
+                if bin_dir.is_dir():
+                    repo_bin = str(bin_dir)
+                    env["VIRTUAL_ENV"] = str(venv_root)
+                    found = True
+                    break
+            if found or cur_dir.parent == cur_dir:
                 break
+            cur_dir = cur_dir.parent
     cur_path = env.get("PATH", "")
     parts = cur_path.split(os.pathsep) if cur_path else []
     py_dir = os.path.dirname(sys.executable)

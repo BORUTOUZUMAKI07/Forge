@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from forge.agent.executor import ActionExecutor
 from forge.agent.planner import generate_plan
@@ -127,6 +128,8 @@ class AgentRunner:
         self._docker_sandbox = docker_sandbox
         self._in_subagent = in_subagent
         self._injected_gateway = gateway
+        self._owned_gateway: ModelGateway | None = None
+        self._lsp_manager: Any = None
         self._cooldown = cooldown
         self._cancel_event = cancel_event
         self.assembler = ContextAssembler(
@@ -136,16 +139,29 @@ class AgentRunner:
         )
 
     def close(self) -> None:
+        if self._lsp_manager is not None:
+            with contextlib.suppress(Exception):
+                self._lsp_manager.close()
+            self._lsp_manager = None
+        if self._owned_gateway is not None:
+            with contextlib.suppress(Exception):
+                self._owned_gateway.close()
+            self._owned_gateway = None
         self.store.close()
 
     def _build_gateway(self, budget_guard: BudgetGuard) -> ModelGateway:
         if self._injected_gateway is not None:
             self._injected_gateway.budget_guard = budget_guard
             return self._injected_gateway
+        if self._owned_gateway is not None:
+            with contextlib.suppress(Exception):
+                self._owned_gateway.close()
         cache = ResponseCache(self.forge_dir / "cache", enabled=self.config.response_cache_enabled)
-        return build_gateway(
+        gw = build_gateway(
             self.config, budget_guard=budget_guard, cache=cache, cooldown=self._cooldown
         )
+        self._owned_gateway = gw
+        return gw
 
     def _save_budget(self, guard: BudgetGuard) -> BudgetSnapshot:
         snap = guard.snapshot()
@@ -488,8 +504,12 @@ class AgentRunner:
         last_error_fp: str,
         same_error_count: int,
     ) -> FinalVerdict:
+        from forge.lsp.manager import LSPManager
+
         audit = AuditLog(trace_dir=self.trace_dir, session_id=session_id, store=self.store)
         gateway = self._build_gateway(guard)
+        if self._lsp_manager is None:
+            self._lsp_manager = LSPManager(self.repo_root)
         sm = StateMachine(state=start_state, plan_only=plan_only)
         tool_ctx = ToolContext(
             jail=self.jail,
@@ -499,6 +519,7 @@ class AgentRunner:
             permissions=self.permissions,
             explicit_approve_ask=self.explicit_approve_ask,
             docker_sandbox=self._docker_sandbox,
+            lsp_manager=self._lsp_manager,
             in_subagent=self._in_subagent,
         )
 
@@ -839,6 +860,7 @@ class AgentRunner:
                         transition(AgentState.VERIFY, "ask mode makes no edits")
                         continue
 
+                    seed_repair_tool_results: tuple[tuple[str, str, Any], ...] = ()
                     if pending_repair_action is not None:
                         action = pending_repair_action
                         pending_repair_action = None
@@ -862,6 +884,8 @@ class AgentRunner:
                         if outcome.error:
                             latest_error = outcome.error
                             history_entries.append(f"REPAIR PATCH APPLY ERROR: {outcome.error}")
+                        if action.action == "tool_calls" and outcome.tool_results:
+                            seed_repair_tool_results = outcome.tool_results
                         # tool_calls or patch mismatch falls through into bounded EDIT loop.
 
                     if context_bundle is None:
@@ -909,6 +933,29 @@ class AgentRunner:
                             ),
                         ),
                     ]
+                    if seed_repair_tool_results:
+                        from forge.gateway.tools import ToolCall as _TC
+
+                        native_messages.append(
+                            make_assistant_tool_calls_message(
+                                "Repair inspection tool calls",
+                                [
+                                    _TC(id=cid, name=cname, arguments={})
+                                    for cid, cname, _ in seed_repair_tool_results
+                                ],
+                            )
+                        )
+                        for cid, cname, cres in seed_repair_tool_results:
+                            payload_seed: object = (
+                                cres.data if cres.ok else {"ok": False, "error": cres.error}
+                            )
+                            native_messages.append(
+                                make_tool_result_message(
+                                    tool_call_id=cid,
+                                    tool_name=cname,
+                                    result_payload=payload_seed,
+                                )
+                            )
                     parse_retries = 0
                     for _ in range(5):
                         messages = (

@@ -44,6 +44,9 @@ def _search_with_rg(
     case_sensitive: bool,
     timeout: float,
 ) -> tuple[list[dict[str, Any]], bool]:
+    import contextlib
+    import threading
+
     cmd = [
         rg_bin,
         "--line-number",
@@ -51,6 +54,8 @@ def _search_with_rg(
         "--no-heading",
         "--color",
         "never",
+        "--max-filesize",
+        "1M",
         "--max-count",
         str(max_results),
     ]
@@ -62,44 +67,83 @@ def _search_with_rg(
         cmd.extend(["--glob", glob])
     cmd.extend(["--", pattern, "."])
 
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
         cwd=str(search_root),
-        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
-        check=False,
     )
+    err_buf: list[str] = []
+
+    def _drain_err() -> None:
+        assert proc.stderr is not None
+        with contextlib.suppress(OSError, ValueError):
+            data = proc.stderr.read(8192)
+            if data:
+                err_buf.append(data)
+
+    err_thread = threading.Thread(target=_drain_err, daemon=True)
+    err_thread.start()
     matches: list[dict[str, Any]] = []
     truncated = False
-    if proc.returncode not in (0, 1):
-        raise RuntimeError(proc.stderr.strip() or f"rg exited with code {proc.returncode}")
-
+    deadline = time.monotonic() + max(0.5, timeout)
     rg_line_re = re.compile(
         r"^(?P<path>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<text>.*)$"
     )
-    for line in proc.stdout.splitlines():
-        m = rg_line_re.match(line)
-        if not m:
-            continue
-        file_str = m.group("path")
-        line_no = int(m.group("line"))
-        col_no = int(m.group("col"))
-        snippet = m.group("text")
+    stopped_early = False
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if time.monotonic() > deadline:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            m = rg_line_re.match(line.rstrip("\r\n"))
+            if not m:
+                continue
+            file_str = m.group("path")
+            line_no = int(m.group("line"))
+            col_no = int(m.group("col"))
+            snippet = m.group("text")
+            try:
+                candidate = Path(file_str)
+                full_path = candidate if candidate.is_absolute() else (search_root / candidate)
+                rel = full_path.resolve().relative_to(repo_root).as_posix()
+            except (ValueError, OSError):
+                continue
+            if is_sensitive_read_path(rel):
+                continue
+            matches.append({"path": rel, "line": line_no, "column": col_no, "text": snippet[:400]})
+            if len(matches) >= max_results:
+                truncated = True
+                stopped_early = True
+                break
+        if stopped_early:
+            with contextlib.suppress(OSError):
+                proc.terminate()
         try:
-            candidate = Path(file_str)
-            full_path = candidate if candidate.is_absolute() else (search_root / candidate)
-            rel = full_path.resolve().relative_to(repo_root).as_posix()
-        except (ValueError, OSError):
-            continue
-        if is_sensitive_read_path(rel):
-            continue
-        matches.append({"path": rel, "line": line_no, "column": col_no, "text": snippet[:400]})
-        if len(matches) >= max_results:
-            truncated = True
-            break
+            proc.wait(timeout=max(0.5, min(3.0, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        err_thread.join(timeout=1.0)
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+        if proc.stderr is not None and not err_thread.is_alive():
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+    if not stopped_early and proc.returncode not in (0, 1, None):
+        err_msg = "".join(err_buf).strip()
+        raise RuntimeError(err_msg or f"rg exited with code {proc.returncode}")
     return matches, truncated
 
 

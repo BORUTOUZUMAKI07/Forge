@@ -65,6 +65,7 @@ class ToolContext:
     explicit_approve_ask: bool = False
     repo_map_provider: Callable[[int], dict[str, Any]] | None = None
     docker_sandbox: Any = None
+    lsp_manager: Any = None
     in_subagent: bool = False
 
     @property

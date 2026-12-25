@@ -83,6 +83,13 @@ class ModelGateway:
         self._backoff_base = backoff_base_seconds
         self._max_backoff = max_backoff_seconds
 
+    def close(self) -> None:
+        """Close any lazily pooled HTTP clients across all registered providers."""
+        for prov in self.providers.values():
+            close_fn = getattr(prov, "close", None)
+            if callable(close_fn):
+                close_fn()
+
     def count_tokens(self, text: str, model: str = "") -> int:
         return count_tokens_estimate(text, model)
 
@@ -121,24 +128,31 @@ class ModelGateway:
     ) -> str:
         """Resolve model name safely across fallback providers.
 
-        - Supports explicit `<provider>:<model>` and `<provider>/<model>` syntax
-          (only applied to that provider).
-        - Applies unqualified `requested` / `default_model` / `fast_model` to the primary
-          provider; fallback providers always use their own default/fast model to avoid
-          sending e.g. a Groq model ID to Gemini or Ollama.
+        - Supports unambiguous `<provider>:<model>` syntax (only applied to that provider).
+        - Supports `<provider>/<model>` prefix stripping for the matching provider
+          (e.g. `groq/openai/gpt-oss-120b` -> `openai/gpt-oss-120b` on Groq).
+        - Preserves OpenRouter `<vendor>/<model>` IDs (e.g. `openai/gpt-4o-mini`) when
+          OpenRouter is the primary provider.
+        - Fallback providers always use their own default/fast model when given an
+          unqualified model ID or another provider's prefixed model ID.
         """
         raw = requested or (self.fast_model if fast else self.default_model)
         if raw:
-            for sep in (":", "/"):
-                if sep in raw:
-                    # OpenRouter model IDs legitimately use `<vendor>/<model>` (e.g. `openai/gpt-4o-mini`).
-                    if sep == "/" and provider.name == "openrouter":
-                        continue
-                    prefix, rest = raw.split(sep, 1)
-                    if prefix.lower() in self.providers and rest.strip():
-                        if prefix.lower() == provider.name:
-                            return rest.strip()
-                        return provider.fast_model if fast else provider.default_model
+            if ":" in raw:
+                prefix, rest = raw.split(":", 1)
+                if prefix.lower() in self.providers and rest.strip():
+                    if prefix.lower() == provider.name:
+                        return rest.strip()
+                    return provider.fast_model if fast else provider.default_model
+            if "/" in raw:
+                prefix, rest = raw.split("/", 1)
+                prefix_l = prefix.lower()
+                if prefix_l == provider.name and rest.strip():
+                    return rest.strip()
+                if provider.name == "openrouter" and is_primary and rest.strip():
+                    return raw
+                if prefix_l in self.providers and rest.strip():
+                    return provider.fast_model if fast else provider.default_model
             if is_primary:
                 return raw
         return provider.fast_model if fast else provider.default_model

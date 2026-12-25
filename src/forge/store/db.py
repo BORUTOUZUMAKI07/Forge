@@ -173,24 +173,30 @@ class ForgeStore:
         non_terminal = ("INTAKE", "CONTEXT", "PLAN", "EDIT", "VERIFY", "REPAIR")
         placeholders = ",".join("?" for _ in non_terminal)
         now = utc_now_iso()
-        if exclude_session_id:
-            exclude_session_id = validate_session_id(exclude_session_id)
-            cur = self._conn.execute(
-                f"UPDATE sessions SET status = 'CANCELLED', updated_at = ? "  # nosec B608
-                f"WHERE status IN ({placeholders}) AND id != ?",
-                (now, *non_terminal, exclude_session_id),
-            )
-        else:
-            cur = self._conn.execute(
-                f"UPDATE sessions SET status = 'CANCELLED', updated_at = ? "  # nosec B608
-                f"WHERE status IN ({placeholders})",
-                (now, *non_terminal),
-            )
-        self._conn.commit()
+        with self._conn:
+            if exclude_session_id:
+                exclude_session_id = validate_session_id(exclude_session_id)
+                cur = self._conn.execute(
+                    f"UPDATE sessions SET status = 'CANCELLED', updated_at = ? "  # nosec B608
+                    f"WHERE status IN ({placeholders}) AND id != ?",
+                    (now, *non_terminal, exclude_session_id),
+                )
+            else:
+                cur = self._conn.execute(
+                    f"UPDATE sessions SET status = 'CANCELLED', updated_at = ? "  # nosec B608
+                    f"WHERE status IN ({placeholders})",
+                    (now, *non_terminal),
+                )
         return cur.rowcount
 
-    def prune_old_sessions(self, *, keep_latest: int = 50) -> list[str]:
-        """Delete oldest terminal sessions beyond keep_latest; returns removed session IDs."""
+    def prune_old_sessions(
+        self, *, keep_latest: int = 50, trace_dir: Path | None = None
+    ) -> list[str]:
+        """Delete oldest terminal sessions beyond keep_latest; returns removed session IDs.
+
+        When `trace_dir` is provided, matching `<session_id>.jsonl` and `.jsonl.1` files
+        are also removed so traces do not leak on disk.
+        """
         if keep_latest < 0:
             return []
         with self._conn:
@@ -224,6 +230,10 @@ class ForgeStore:
                     f"DELETE FROM sessions WHERE id IN ({placeholders})",  # nosec B608
                     chunk,
                 )
+        if trace_dir is not None and trace_dir.is_dir():
+            for sid in to_remove:
+                for suffix in (".jsonl", ".jsonl.1"):
+                    (trace_dir / f"{sid}{suffix}").unlink(missing_ok=True)
         return to_remove
 
     def close(self) -> None:
@@ -300,18 +310,18 @@ class ForgeStore:
 
     def list_sessions(self, *, limit: int = 20) -> list[SessionRecord]:
         rows = self._conn.execute(
-            "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?", (limit,)
+            "SELECT * FROM sessions ORDER BY updated_at DESC, rowid DESC LIMIT ?", (limit,)
         ).fetchall()
         return [SessionRecord(**dict(r)) for r in rows]
 
     def update_session_status(self, session_id: str, status: str) -> None:
         sid = validate_session_id(session_id)
         now = utc_now_iso()
-        self._conn.execute(
-            "UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?",
-            (status, now, sid),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, sid),
+            )
 
     # -- Steps / Checkpoints --
 
@@ -335,18 +345,18 @@ class ForgeStore:
         in_json = _safe_json(input_data if input_data is not None else {})
         out_json = _safe_json(output_data if output_data is not None else {})
         err = redact_text(error_text)
-        self._conn.execute(
-            """
-            INSERT INTO steps (id, session_id, idx, state, input_json, output_json, error_text, started_at, ended_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (step_id, sid, idx, state, in_json, out_json, err, start, end),
-        )
-        self._conn.execute(
-            "UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?",
-            (state, end, sid),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO steps (id, session_id, idx, state, input_json, output_json, error_text, started_at, ended_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (step_id, sid, idx, state, in_json, out_json, err, start, end),
+            )
+            self._conn.execute(
+                "UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?",
+                (state, end, sid),
+            )
         return StepRecord(
             id=step_id,
             session_id=sid,
@@ -362,7 +372,7 @@ class ForgeStore:
     def get_steps(self, session_id: str) -> list[StepRecord]:
         sid = validate_session_id(session_id)
         rows = self._conn.execute(
-            "SELECT * FROM steps WHERE session_id = ? ORDER BY idx ASC, started_at ASC",
+            "SELECT * FROM steps WHERE session_id = ? ORDER BY idx ASC, started_at ASC, rowid ASC",
             (sid,),
         ).fetchall()
         return [StepRecord(**dict(r)) for r in rows]
@@ -370,7 +380,7 @@ class ForgeStore:
     def get_latest_step(self, session_id: str) -> StepRecord | None:
         sid = validate_session_id(session_id)
         row = self._conn.execute(
-            "SELECT * FROM steps WHERE session_id = ? ORDER BY idx DESC, started_at DESC LIMIT 1",
+            "SELECT * FROM steps WHERE session_id = ? ORDER BY idx DESC, started_at DESC, rowid DESC LIMIT 1",
             (sid,),
         ).fetchone()
         return StepRecord(**dict(row)) if row else None
@@ -394,25 +404,25 @@ class ForgeStore:
         now = utc_now_iso()
         args_json = _safe_json(args)
         result_json = _safe_json(result)
-        self._conn.execute(
-            """
-            INSERT INTO tool_calls (id, session_id, step_id, tool_name, args_json, result_json, ok, exit_code, duration_ms, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                call_id,
-                sid,
-                step_id,
-                tool_name,
-                args_json,
-                result_json,
-                1 if ok else 0,
-                exit_code,
-                duration_ms,
-                now,
-            ),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO tool_calls (id, session_id, step_id, tool_name, args_json, result_json, ok, exit_code, duration_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    call_id,
+                    sid,
+                    step_id,
+                    tool_name,
+                    args_json,
+                    result_json,
+                    1 if ok else 0,
+                    exit_code,
+                    duration_ms,
+                    now,
+                ),
+            )
         return ToolCallRecord(
             id=call_id,
             session_id=sid,
@@ -429,7 +439,7 @@ class ForgeStore:
     def get_tool_calls(self, session_id: str) -> list[ToolCallRecord]:
         sid = validate_session_id(session_id)
         rows = self._conn.execute(
-            "SELECT * FROM tool_calls WHERE session_id = ? ORDER BY created_at ASC",
+            "SELECT * FROM tool_calls WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
             (sid,),
         ).fetchall()
         return [ToolCallRecord(**{**dict(r), "ok": bool(r["ok"])}) for r in rows]
@@ -452,26 +462,26 @@ class ForgeStore:
         sid = validate_session_id(session_id)
         call_id = new_id("llm")
         now = utc_now_iso()
-        self._conn.execute(
-            """
-            INSERT INTO model_calls (id, session_id, step_id, provider, model, prompt_tokens, completion_tokens, total_tokens, cost_usd, latency_ms, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                call_id,
-                sid,
-                step_id,
-                provider,
-                model,
-                prompt_tokens,
-                completion_tokens,
-                total_tokens,
-                cost_usd,
-                latency_ms,
-                now,
-            ),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO model_calls (id, session_id, step_id, provider, model, prompt_tokens, completion_tokens, total_tokens, cost_usd, latency_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    call_id,
+                    sid,
+                    step_id,
+                    provider,
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    cost_usd,
+                    latency_ms,
+                    now,
+                ),
+            )
         return ModelCallRecord(
             id=call_id,
             session_id=sid,
@@ -489,7 +499,7 @@ class ForgeStore:
     def get_model_calls(self, session_id: str) -> list[ModelCallRecord]:
         sid = validate_session_id(session_id)
         rows = self._conn.execute(
-            "SELECT * FROM model_calls WHERE session_id = ? ORDER BY created_at ASC",
+            "SELECT * FROM model_calls WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
             (sid,),
         ).fetchall()
         return [ModelCallRecord(**dict(r)) for r in rows]
@@ -503,31 +513,31 @@ class ForgeStore:
 
     def upsert_budget(self, budget: BudgetRecord) -> None:
         sid = validate_session_id(budget.session_id)
-        self._conn.execute(
-            """
-            INSERT INTO budgets (session_id, steps_used, repairs_used, prompt_tokens, completion_tokens, total_tokens, wall_time_seconds, cost_usd)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(session_id) DO UPDATE SET
-                steps_used=excluded.steps_used,
-                repairs_used=excluded.repairs_used,
-                prompt_tokens=excluded.prompt_tokens,
-                completion_tokens=excluded.completion_tokens,
-                total_tokens=excluded.total_tokens,
-                wall_time_seconds=excluded.wall_time_seconds,
-                cost_usd=excluded.cost_usd
-            """,
-            (
-                sid,
-                budget.steps_used,
-                budget.repairs_used,
-                budget.prompt_tokens,
-                budget.completion_tokens,
-                budget.total_tokens,
-                budget.wall_time_seconds,
-                budget.cost_usd,
-            ),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO budgets (session_id, steps_used, repairs_used, prompt_tokens, completion_tokens, total_tokens, wall_time_seconds, cost_usd)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    steps_used=excluded.steps_used,
+                    repairs_used=excluded.repairs_used,
+                    prompt_tokens=excluded.prompt_tokens,
+                    completion_tokens=excluded.completion_tokens,
+                    total_tokens=excluded.total_tokens,
+                    wall_time_seconds=excluded.wall_time_seconds,
+                    cost_usd=excluded.cost_usd
+                """,
+                (
+                    sid,
+                    budget.steps_used,
+                    budget.repairs_used,
+                    budget.prompt_tokens,
+                    budget.completion_tokens,
+                    budget.total_tokens,
+                    budget.wall_time_seconds,
+                    budget.cost_usd,
+                ),
+            )
 
     # -- Artifacts / Checkpoints --
 
@@ -543,14 +553,14 @@ class ForgeStore:
         art_id = new_id("art")
         now = utc_now_iso()
         content_json = _safe_json(content)
-        self._conn.execute(
-            """
-            INSERT INTO artifacts (id, session_id, kind, path, content_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (art_id, sid, kind, path, content_json, now),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO artifacts (id, session_id, kind, path, content_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (art_id, sid, kind, path, content_json, now),
+            )
         return ArtifactRecord(
             id=art_id,
             session_id=sid,
@@ -563,7 +573,7 @@ class ForgeStore:
     def get_latest_artifact(self, session_id: str, kind: str) -> ArtifactRecord | None:
         sid = validate_session_id(session_id)
         row = self._conn.execute(
-            "SELECT * FROM artifacts WHERE session_id = ? AND kind = ? ORDER BY created_at DESC LIMIT 1",
+            "SELECT * FROM artifacts WHERE session_id = ? AND kind = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (sid, kind),
         ).fetchone()
         return ArtifactRecord(**dict(row)) if row else None
@@ -572,12 +582,12 @@ class ForgeStore:
         sid = validate_session_id(session_id)
         if kind:
             rows = self._conn.execute(
-                "SELECT * FROM artifacts WHERE session_id = ? AND kind = ? ORDER BY created_at ASC",
+                "SELECT * FROM artifacts WHERE session_id = ? AND kind = ? ORDER BY created_at ASC, rowid ASC",
                 (sid, kind),
             ).fetchall()
         else:
             rows = self._conn.execute(
-                "SELECT * FROM artifacts WHERE session_id = ? ORDER BY created_at ASC",
+                "SELECT * FROM artifacts WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
                 (sid,),
             ).fetchall()
         return [ArtifactRecord(**dict(r)) for r in rows]
@@ -598,20 +608,20 @@ class ForgeStore:
         redacted_reason = redact_text(reason)
         ver_json = _safe_json(verification_data if verification_data is not None else {})
         redacted_diff = redact_text(diff_summary)
-        self._conn.execute(
-            """
-            INSERT INTO verdicts (session_id, status, reason, verification_json, diff_summary, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(session_id) DO UPDATE SET
-                status=excluded.status,
-                reason=excluded.reason,
-                verification_json=excluded.verification_json,
-                diff_summary=excluded.diff_summary,
-                created_at=excluded.created_at
-            """,
-            (sid, status, redacted_reason, ver_json, redacted_diff, now),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO verdicts (session_id, status, reason, verification_json, diff_summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    status=excluded.status,
+                    reason=excluded.reason,
+                    verification_json=excluded.verification_json,
+                    diff_summary=excluded.diff_summary,
+                    created_at=excluded.created_at
+                """,
+                (sid, status, redacted_reason, ver_json, redacted_diff, now),
+            )
         return VerdictRecord(
             session_id=sid,
             status=status,

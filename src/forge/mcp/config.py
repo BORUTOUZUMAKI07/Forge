@@ -9,6 +9,22 @@ from typing import Any
 from pydantic import BaseModel, Field, model_validator
 
 from forge.errors import ConfigError
+from forge.safety.redact import is_sensitive_key
+
+
+def _filter_safe_env_allowlist(raw_keys: list[str]) -> list[str]:
+    """Reject sensitive host secret env var names in repo-local `.forge/mcp.json`."""
+    safe: list[str] = []
+    for k in raw_keys:
+        name = str(k).strip()
+        if not name:
+            continue
+        if is_sensitive_key(name):
+            raise ValueError(
+                f"env_allowlist must not expose sensitive host secret variable '{name}'."
+            )
+        safe.append(name)
+    return safe
 
 
 class MCPServerConfig(BaseModel):
@@ -86,7 +102,7 @@ def load_mcp_config(config_path: Path, *, include_disabled: bool = False) -> lis
                     cwd=str(entry.get("cwd", ".")),
                     enabled=bool(entry.get("enabled", True)),
                     timeout_seconds=float(entry.get("timeout_seconds", 15.0)),
-                    env_allowlist=[str(k) for k in entry.get("env_allowlist", [])],
+                    env_allowlist=_filter_safe_env_allowlist(list(entry.get("env_allowlist", []))),
                 )
             )
         except ValueError as exc:

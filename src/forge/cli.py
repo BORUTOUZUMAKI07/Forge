@@ -101,37 +101,41 @@ def _make_callbacks() -> AgentCallbacks:
             AgentState.REPAIR: "magenta",
             AgentState.VERIFY: "cyan",
         }.get(state, "blue")
-        suffix = f" — {redact_text(reason)}" if reason else ""
+        suffix = f" — {escape(redact_text(reason))}" if reason else ""
         console.print(f"[{style}]STATE {state.value}[/{style}]{suffix}")
 
     def on_plan(steps: list[str], summary: str) -> None:
         body = (f"{redact_text(summary)}\n\n" if summary else "") + "\n".join(
             f"{i}. {redact_text(s)}" for i, s in enumerate(steps, 1)
         )
-        console.print(Panel(body or "(no plan steps)", title="Plan", border_style="cyan"))
+        console.print(Panel(Text(body or "(no plan steps)"), title="Plan", border_style="cyan"))
 
     def on_tool(name: str, ok: bool, duration_ms: int, detail: str) -> None:
         status = "[green]PASS[/green]" if ok else "[red]FAIL[/red]"
-        extra = f" — {redact_text(detail[:160])}" if detail else ""
-        console.print(f"  TOOL [bold]{name}[/bold] {status} ({duration_ms}ms){extra}")
+        extra = f" — {escape(redact_text(detail[:160]))}" if detail else ""
+        console.print(f"  TOOL [bold]{escape(name)}[/bold] {status} ({duration_ms}ms){extra}")
 
     def on_model(resp: ModelResponse) -> None:
         cost_txt = f"${resp.cost_usd:.5f}" if resp.cost_usd is not None else "n/a"
         est_tag = " (est)" if resp.tokens_estimated else ""
         console.print(
-            f"  MODEL {resp.provider}/{resp.model} — {resp.total_tokens} tok{est_tag}, "
+            f"  MODEL {escape(resp.provider)}/{escape(resp.model)} — {resp.total_tokens} tok{est_tag}, "
             f"{resp.latency_ms}ms, cost={cost_txt}"
         )
 
     def on_verify(res: VerificationResult) -> None:
         color = "green" if res.status == VerdictStatus.VERIFIED_PASS else "red"
-        console.print(f"  VERIFY [{color}]{res.status.value}[/{color}]: {redact_text(res.reason)}")
+        console.print(
+            f"  VERIFY [{color}]{res.status.value}[/{color}]: {escape(redact_text(res.reason))}"
+        )
         for chk in res.checks:
             tag = "[green]PASS[/green]" if chk.passed else "[red]FAIL[/red]"
-            console.print(f"    {tag} `{chk.command}` (exit={chk.exit_code}, {chk.duration_ms}ms)")
+            console.print(
+                f"    {tag} `{escape(chk.command)}` (exit={chk.exit_code}, {chk.duration_ms}ms)"
+            )
 
     def on_info(msg: str) -> None:
-        console.print(f"[dim]{redact_text(msg)}[/dim]")
+        console.print(f"[dim]{escape(redact_text(msg))}[/dim]")
 
     return AgentCallbacks(
         on_state=on_state,
@@ -154,18 +158,18 @@ def _render_verdict(verdict: FinalVerdict) -> None:
     cost_str = f"${verdict.cost_usd:.6f}" if verdict.cost_usd is not None else "not measured"
     diff_stat = format_diff_stat(verdict.diff_summary)
     lines = [
-        f"Session:   {verdict.session_id}",
+        f"Session:   {escape(verdict.session_id)}",
         f"Verdict:   [{color}]{verdict.status.value}[/{color}]",
-        f"Reason:    {redact_text(verdict.reason)}",
-        f"Changes:   {diff_stat}",
+        f"Reason:    {escape(redact_text(verdict.reason))}",
+        f"Changes:   {escape(diff_stat)}",
         f"Steps:     {verdict.steps_used} | Repairs: {verdict.repairs_used} | Tokens: {verdict.total_tokens}",
         f"Wall time: {verdict.wall_time_seconds:.2f}s | Cost: {cost_str}",
     ]
     if verdict.changed_files:
-        lines.append("Files:     " + ", ".join(verdict.changed_files[:15]))
+        lines.append("Files:     " + escape(", ".join(verdict.changed_files[:15])))
     if verdict.status != VerdictStatus.VERIFIED_PASS:
         lines.append(
-            f"Next:      forge logs {verdict.session_id}  |  forge resume {verdict.session_id}"
+            f"Next:      forge logs {escape(verdict.session_id)}  |  forge resume {escape(verdict.session_id)}"
         )
     console.print(Panel("\n".join(lines), title="Final Verdict", border_style=color))
 
@@ -449,7 +453,11 @@ def doctor(
         table.add_column("Status")
         table.add_column("Details")
         for c in checks:
-            table.add_row(c["check"], style_map.get(c["status"], c["status"]), c["details"])
+            table.add_row(
+                escape(c["check"]),
+                style_map.get(c["status"], escape(c["status"])),
+                escape(c["details"]),
+            )
         console.print(table)
 
     if critical_failed:
@@ -858,7 +866,13 @@ def sessions(
     table.add_column("Updated", style="dim")
     table.add_column("Task")
     for r in records:
-        table.add_row(r.id, r.status, r.mode, r.updated_at[:19], redact_text(r.task)[:60])
+        table.add_row(
+            escape(r.id),
+            escape(r.status),
+            escape(r.mode),
+            escape(r.updated_at[:19]),
+            escape(redact_text(r.task)[:60]),
+        )
     console.print(table)
 
 
@@ -922,7 +936,7 @@ def status(
         lines.append(f"Verdict:    {verdict.status} — {redact_text(verdict.reason)}")
     if touched:
         lines.append("Files:      " + ", ".join(touched))
-    console.print(Panel("\n".join(lines), title="Session Status", border_style="cyan"))
+    console.print(Panel(Text("\n".join(lines)), title="Session Status", border_style="cyan"))
 
 
 @app.command()
@@ -945,7 +959,7 @@ def logs(
         console.print(f"[yellow]No trace events found for session {session_id}[/yellow]")
         return
 
-    table = Table(title=f"Trace: {session_id} (last {len(events)})", show_header=True)
+    table = Table(title=f"Trace: {escape(session_id)} (last {len(events)})", show_header=True)
     table.add_column("Time", style="dim")
     table.add_column("Event", style="cyan")
     table.add_column("Summary")
@@ -954,7 +968,7 @@ def logs(
         ts = str(ev.get("ts", ""))[11:19]
         event_name = str(ev.get("event", ""))
         data_str = redact_text(json.dumps(ev.get("data", {}), ensure_ascii=False))
-        table.add_row(ts, event_name, data_str[:140])
+        table.add_row(escape(ts), escape(event_name), escape(data_str[:140]))
     console.print(table)
 
 
@@ -1202,7 +1216,7 @@ def mcp_list(
         console.print(f"[dim]No MCP servers configured at {mcp_path}[/dim]")
         return
 
-    table = Table(title=f"MCP Servers ({mcp_path})", show_header=True)
+    table = Table(title=f"MCP Servers ({escape(str(mcp_path))})", show_header=True)
     table.add_column("Name", style="cyan")
     table.add_column("Transport")
     table.add_column("Enabled")
@@ -1211,11 +1225,11 @@ def mcp_list(
     table.add_column("Timeout")
     for srv in servers:
         table.add_row(
-            srv.name,
+            escape(srv.name),
             "http" if srv.url else "stdio",
             "[green]yes[/green]" if srv.enabled else "[dim]no[/dim]",
-            srv.url or " ".join(srv.command),
-            srv.cwd if not srv.url else "-",
+            escape(srv.url or " ".join(srv.command)),
+            escape(srv.cwd if not srv.url else "-"),
             f"{srv.timeout_seconds:.1f}s",
         )
     console.print(table)
@@ -1356,12 +1370,12 @@ def mcp_health(
         )
         caps = ", ".join(item.get("capabilities") or []) or "-"
         table.add_row(
-            str(item["name"]),
-            str(item.get("transport", "-")),
-            f"[{style}]{item['status']}[/{style}]",
-            str(item["tools_count"]),
-            caps,
-            redact_text(str(item["error"] or "")),
+            escape(str(item["name"])),
+            escape(str(item.get("transport", "-"))),
+            f"[{style}]{escape(str(item['status']))}[/{style}]",
+            escape(str(item["tools_count"])),
+            escape(caps),
+            escape(redact_text(str(item["error"] or ""))),
         )
     console.print(table)
 
@@ -1477,15 +1491,15 @@ def mcp_resources(
     if not items:
         console.print(f"[dim]No resources exposed by '{name}'.[/dim]")
         return
-    table = Table(title=f"MCP Resources ({name})", show_header=True)
+    table = Table(title=f"MCP Resources ({escape(name)})", show_header=True)
     table.add_column("URI", style="cyan")
     table.add_column("Name")
     table.add_column("Description")
     for item in items:
         table.add_row(
-            str(item.get("uri", "")),
-            str(item.get("name", "")),
-            redact_text(str(item.get("description", ""))[:100]),
+            escape(str(item.get("uri", ""))),
+            escape(str(item.get("name", ""))),
+            escape(redact_text(str(item.get("description", ""))[:100])),
         )
     console.print(table)
 
@@ -1516,7 +1530,13 @@ def mcp_resource_read(
         )
     else:
         rendered = redact_text(json.dumps(data, indent=2))
-    console.print(Panel(rendered[:12000], title=f"{name}: {uri}", border_style="cyan"))
+    console.print(
+        Panel(
+            Text(rendered[:12000]),
+            title=escape(f"{name}: {uri}"),
+            border_style="cyan",
+        )
+    )
 
 
 @mcp_app.command(name="prompts")
@@ -1540,12 +1560,13 @@ def mcp_prompts(
     if not items:
         console.print(f"[dim]No prompts exposed by '{name}'.[/dim]")
         return
-    table = Table(title=f"MCP Prompts ({name})", show_header=True)
+    table = Table(title=f"MCP Prompts ({escape(name)})", show_header=True)
     table.add_column("Name", style="cyan")
     table.add_column("Description")
     for item in items:
         table.add_row(
-            str(item.get("name", "")), redact_text(str(item.get("description", ""))[:100])
+            escape(str(item.get("name", ""))),
+            escape(redact_text(str(item.get("description", ""))[:100])),
         )
     console.print(table)
 
@@ -1580,8 +1601,8 @@ def mcp_prompt_get(
         return
     console.print(
         Panel(
-            redact_text(json.dumps(data, indent=2))[:12000],
-            title=f"{name}: prompt {prompt_name}",
+            Text(redact_text(json.dumps(data, indent=2))[:12000]),
+            title=escape(f"{name}: prompt {prompt_name}"),
             border_style="cyan",
         )
     )
@@ -1715,6 +1736,8 @@ def review(
             cwd=str(repo_root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             env=env,
             check=False,
@@ -1780,8 +1803,10 @@ def review(
             model=model,
         )
     except ForgeError as exc:
-        console.print(f"[bold red]Review failed:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]Review failed:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
+    finally:
+        gateway.close()
 
     text = redact_text(resp.text.strip())
     if as_json:
@@ -1802,8 +1827,8 @@ def review(
 
     console.print(
         Panel(
-            text or "(empty review)",
-            title=f"Forge Review ({resp.provider}/{resp.model})",
+            Text(text or "(empty review)"),
+            title=escape(f"Forge Review ({resp.provider}/{resp.model})"),
             border_style="cyan",
         )
     )

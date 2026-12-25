@@ -74,6 +74,9 @@ class GetDiagnosticsTool(Tool):
         assert_read_allowed(rel)
         if not resolved.is_file():
             return ToolResult(ok=False, error=f"Not a regular file: {raw_path}")
+        if ctx.lsp_manager is not None:
+            report = ctx.lsp_manager.get_diagnostics(rel)
+            return ToolResult(ok=True, data=report.model_dump())
         mgr = LSPManager(ctx.jail.repo_root)
         try:
             report = mgr.get_diagnostics(rel)

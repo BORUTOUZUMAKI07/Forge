@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -132,6 +131,7 @@ class OSSandbox:
         timeout_seconds: float = 120.0,
         max_output_chars: int = 20_000,
     ) -> CommandExecution:
+        from forge.sandbox.container import _run_bounded_command
         from forge.tools.shell import build_sanitized_env
 
         argv = self.build_command(shell_cmd, workdir_rel=workdir_rel)
@@ -139,27 +139,17 @@ class OSSandbox:
             self.repo_root if workdir_rel in {"", "."} else (self.repo_root / workdir_rel).resolve()
         )
         start = time.perf_counter()
-        timed_out = False
-        try:
-            proc = subprocess.run(
-                argv,
-                cwd=str(target_dir) if self.backend == "sandbox-exec" else None,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_seconds,
-                env=build_sanitized_env(),
-                check=False,
-            )
-            exit_code = proc.returncode
-            stdout = redact_text(proc.stdout or "")
-            stderr = redact_text(proc.stderr or "")
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            exit_code = -1
-            stdout = ""
-            stderr = f"OS-sandboxed command timed out after {timeout_seconds}s."
+        exit_code, stdout, stderr, timed_out = _run_bounded_command(
+            argv,
+            cwd=str(target_dir) if self.backend == "sandbox-exec" else None,
+            env=build_sanitized_env(),
+            timeout_seconds=timeout_seconds,
+            max_output_chars=max_output_chars,
+        )
+        if timed_out:
+            stderr = (
+                stderr + f"\nOS-sandboxed command timed out after {timeout_seconds}s."
+            ).strip()
 
         duration_ms = int((time.perf_counter() - start) * 1000)
         stdout_tail, out_t = tail_text(stdout, max_output_chars)
