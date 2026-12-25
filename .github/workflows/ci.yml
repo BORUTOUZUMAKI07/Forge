@@ -66,5 +66,5 @@ jobs:
 
       - name: Dependency audit (pip-audit)
         run: |
-          uv export --no-hashes --format requirements-txt --output-file /tmp/forge-reqs.txt
+          uv export --no-dev --no-emit-project --no-hashes --format requirements-txt --output-file /tmp/forge-reqs.txt
           uvx pip-audit -r /tmp/forge-reqs.txt --strict --progress-spinner off
