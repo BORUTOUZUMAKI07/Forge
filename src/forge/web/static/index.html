@@ -1,178 +1,293 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Forge Local Web IDE</title>
+  <title>Forge IDE</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="logo">◆</span>
-      <span class="brand-name">Forge IDE</span>
-      <span id="repo-badge" class="badge">repo</span>
-      <span id="branch-badge" class="badge accent">branch</span>
+  <!-- Sleek 42px Titlebar -->
+  <header class="titlebar">
+    <div class="brand-group">
+      <span class="brand-mark"><span data-icon="forge" data-size="18"></span>Forge</span>
+      <span id="repo-badge" class="repo-pill">repo</span>
+      <span id="branch-badge" class="branch-pill"><span data-icon="branch" data-size="11"></span><span id="branch-text">main</span></span>
     </div>
-    <div class="controls">
-      <select id="mode-select" title="Execution mode">
-        <option value="edit">mode: edit</option>
-        <option value="ask">mode: ask</option>
-        <option value="auto">mode: auto</option>
-      </select>
-      <select id="sandbox-select" title="Sandbox backend"></select>
-      <button id="btn-quick-open" class="ghost" title="Quick Open (Ctrl+P)">Ctrl+P</button>
-      <button id="btn-search-focus" class="ghost" title="Global Search (Ctrl+Shift+F)">Search</button>
-      <button id="btn-update" class="ghost">Updates</button>
-      <button id="btn-settings" class="ghost">Settings</button>
-      <button id="btn-terminal" class="ghost">Terminal</button>
+    <button id="cmd-trigger" class="cmd-trigger" title="Open Command Palette (Ctrl+K)">
+      <span class="cmd-trigger-left"><span data-icon="search" data-size="13"></span>Search files or run a command…</span>
+      <kbd>Ctrl+K</kbd>
+    </button>
+    <div class="title-actions">
+      <button id="btn-terminal" class="icon-btn" title="Toggle Terminal (Ctrl+`)"><span data-icon="terminal" data-size="15"></span></button>
+      <button id="btn-update" class="icon-btn" title="Check for Updates"><span data-icon="bell" data-size="15"></span><span id="update-dot" class="dot-badge hidden"></span></button>
+      <button id="btn-theme" class="icon-btn" title="Toggle Dark / Light Theme"><span id="theme-ico" data-icon="sun" data-size="15"></span></button>
+      <button id="btn-settings" class="icon-btn" title="Settings & Providers"><span data-icon="settings" data-size="15"></span></button>
     </div>
   </header>
 
-  <main class="workbench">
-    <!-- Left Sidebar -->
-    <aside class="sidebar">
-      <div class="side-tabs">
-        <button class="side-tab active" data-side="files">Files</button>
-        <button class="side-tab" data-side="search">Search</button>
-        <button class="side-tab" data-side="git">Git</button>
-        <button class="side-tab" data-side="sessions">History</button>
+  <main class="shell">
+    <!-- 46px Activity Rail -->
+    <nav class="rail" aria-label="Workspace views">
+      <button class="rail-btn active" data-side="files" title="Explorer"><span data-icon="files" data-size="17"></span></button>
+      <button class="rail-btn" data-side="search" title="Search (Ctrl+Shift+F)"><span data-icon="search" data-size="17"></span></button>
+      <button class="rail-btn" data-side="git" title="Source Control"><span data-icon="git" data-size="17"></span><span id="git-rail-count" class="rail-count hidden">0</span></button>
+      <button class="rail-btn" data-side="sessions" title="Sessions & Walkthroughs"><span data-icon="history" data-size="17"></span></button>
+      <div class="rail-bottom">
+        <button class="rail-btn" id="rail-settings" title="Settings"><span data-icon="settings" data-size="17"></span></button>
       </div>
+    </nav>
+
+    <!-- Resizable Sidebar -->
+    <aside id="sidebar" class="sidebar">
       <div id="side-files" class="side-pane active">
-        <input id="file-filter" class="input" placeholder="Filter files (Ctrl+P)..." />
-        <ul id="file-list" class="list"></ul>
+        <div class="side-head">
+          <span>Explorer</span>
+          <div class="row" style="gap:2px">
+            <button id="btn-collapse-tree" class="icon-btn" style="width:22px;height:22px" title="Collapse All"><span data-icon="collapse" data-size="12"></span></button>
+            <button id="btn-refresh-files" class="icon-btn" style="width:22px;height:22px" title="Refresh Files"><span data-icon="refresh" data-size="12"></span></button>
+          </div>
+        </div>
+        <div class="side-body">
+          <input id="file-filter" class="input" placeholder="Filter files…" />
+          <div id="file-tree" class="tree"></div>
+        </div>
       </div>
+
       <div id="side-search" class="side-pane">
-        <div class="row">
-          <input id="search-input" class="input" placeholder="Regex or semantic query..." />
-          <button id="btn-do-search" class="btn-sm">Find</button>
-        </div>
-        <div class="row gap-sm">
-          <button id="btn-do-semantic" class="ghost full">Semantic Search (Local)</button>
-        </div>
-        <ul id="search-results" class="list"></ul>
-      </div>
-      <div id="side-git" class="side-pane">
-        <div class="git-section">
-          <label class="label">Branch</label>
+        <div class="side-head"><span>Search</span></div>
+        <div class="side-body">
           <div class="row">
-            <select id="branch-select" class="input"></select>
-            <button id="btn-checkout" class="btn-sm">Go</button>
+            <input id="search-input" class="input" placeholder="Regex or semantic query…" />
+            <button id="btn-do-search" class="btn sm primary">Find</button>
           </div>
-        </div>
-        <div class="git-section">
-          <label class="label">Changes</label>
-          <ul id="git-files" class="list"></ul>
-        </div>
-        <div class="git-section">
-          <label class="label">Commit</label>
-          <textarea id="commit-msg" class="textarea" rows="2" placeholder="Commit message..."></textarea>
-          <div class="row gap-sm">
-            <button id="btn-commit" class="btn-sm full">Commit</button>
-            <button id="btn-push" class="btn-sm warn full">Push (Approved)</button>
-          </div>
-          <div class="row gap-sm" style="margin-top:6px">
-            <input id="pr-title" class="input" placeholder="PR title (optional)..." />
-            <button id="btn-pr" class="btn-sm">PR</button>
-          </div>
+          <button id="btn-do-semantic" class="btn sm" style="width:100%"><span data-icon="sparkles" data-size="12"></span>Local Semantic Search</button>
+          <div id="search-meta" class="dim"></div>
+          <div id="search-results" style="overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:3px"></div>
         </div>
       </div>
+
+      <div id="side-git" class="side-pane">
+        <div class="side-head">
+          <span>Source Control</span>
+          <button id="btn-refresh-git" class="icon-btn" style="width:22px;height:22px" title="Refresh Git"><span data-icon="refresh" data-size="12"></span></button>
+        </div>
+        <div class="side-body">
+          <div class="git-card">
+            <div class="row" style="justify-content:space-between"><span class="label" style="margin:0">Branch</span></div>
+            <div class="row">
+              <select id="branch-select" class="input" style="flex:1"></select>
+              <button id="btn-checkout" class="btn sm">Switch</button>
+            </div>
+          </div>
+          <div class="git-card">
+            <textarea id="commit-msg" class="textarea" rows="2" placeholder="Commit message…"></textarea>
+            <div class="row">
+              <button id="btn-commit" class="btn sm primary" style="flex:1">Commit</button>
+              <button id="btn-push" class="btn sm ok" style="flex:1"><span data-icon="upload" data-size="12"></span>Push</button>
+            </div>
+            <div class="row">
+              <input id="pr-title" class="input" placeholder="PR title…" />
+              <button id="btn-pr" class="btn sm">PR</button>
+            </div>
+          </div>
+          <div class="label">Changes <span id="git-files-count" class="tab-count">0</span></div>
+          <div id="git-files" style="display:flex;flex-direction:column;gap:2px;overflow-y:auto;flex:1"></div>
+        </div>
+      </div>
+
       <div id="side-sessions" class="side-pane">
-        <button id="btn-refresh-sessions" class="ghost" style="margin-bottom:6px;width:100%">Refresh</button>
-        <ul id="session-list" class="list"></ul>
+        <div class="side-head">
+          <span>History</span>
+          <button id="btn-refresh-sessions" class="icon-btn" style="width:22px;height:22px" title="Refresh Sessions"><span data-icon="refresh" data-size="12"></span></button>
+        </div>
+        <div class="side-body">
+          <div id="session-list" style="display:flex;flex-direction:column;gap:6px;overflow-y:auto;flex:1"></div>
+        </div>
       </div>
     </aside>
 
-    <!-- Center Editor / Diff / Walkthrough / Parallel / Rules -->
+    <div id="split-left" class="splitter" title="Drag to resize"></div>
+
+    <!-- Center Stage -->
     <section class="center">
-      <div class="editor-tabs">
-        <button class="ed-tab active" data-tab="code">Code</button>
-        <button class="ed-tab" data-tab="diff">Diff & Hunks</button>
-        <button class="ed-tab" data-tab="walkthrough">Walkthrough</button>
-        <button class="ed-tab" data-tab="parallel">Parallel Worktrees</button>
-        <button class="ed-tab" data-tab="rules">Rules & Memory</button>
+      <div class="ed-tabs">
+        <button class="ed-tab active" data-tab="code"><span data-icon="code" data-size="13"></span>Code</button>
+        <button class="ed-tab" data-tab="diff"><span data-icon="diff" data-size="13"></span>Diff <span id="diff-tab-count" class="tab-count">0</span></button>
+        <button class="ed-tab" data-tab="walkthrough"><span data-icon="doc" data-size="13"></span>Walkthrough</button>
+        <button class="ed-tab" data-tab="parallel"><span data-icon="layers" data-size="13"></span>Parallel</button>
+        <button class="ed-tab" data-tab="rules"><span data-icon="book" data-size="13"></span>Rules</button>
       </div>
+
+      <!-- Code Tab -->
       <div id="tab-code" class="ed-pane active">
-        <div id="code-header" class="pane-head">Select a file from the left tree</div>
-        <pre id="code-view" class="code-view"></pre>
+        <div id="code-bar" class="code-bar hidden">
+          <div id="code-crumbs" class="crumbs"></div>
+          <div class="row">
+            <span id="code-lang" class="lang-pill">text</span>
+            <button id="btn-attach-active" class="btn sm ghost"><span data-icon="at" data-size="12"></span>Attach</button>
+            <button id="btn-copy-file" class="btn sm ghost"><span data-icon="copy" data-size="12"></span>Copy</button>
+          </div>
+        </div>
+        <div id="code-empty" class="empty-state">
+          <div class="empty-ico"><span data-icon="forge" data-size="22"></span></div>
+          <h3>Ready to inspect your repository</h3>
+          <p>Select a file from the Explorer tree, or press <kbd>Ctrl+K</kbd> to jump anywhere instantly.</p>
+          <div class="row" style="margin-top:4px">
+            <button id="empty-open-palette" class="btn primary"><span data-icon="search" data-size="13"></span>Open Command Palette</button>
+            <button id="empty-open-diff" class="btn"><span data-icon="diff" data-size="13"></span>View Diff</button>
+          </div>
+        </div>
+        <div id="code-scroll" class="code-scroll hidden">
+          <table id="code-table" class="code-table"><tbody></tbody></table>
+        </div>
       </div>
+
+      <!-- Diff & Hunks Tab -->
       <div id="tab-diff" class="ed-pane">
-        <div class="pane-head row">
-          <span>Working Tree Diff — Per-Hunk Accept / Reject</span>
-          <button id="btn-refresh-diff" class="btn-sm">Refresh Diff</button>
+        <div class="code-bar">
+          <span class="dim" id="diff-summary-text">Working tree changes — accept or reject per hunk</span>
+          <div class="row">
+            <div class="seg-toggle">
+              <button id="diff-mode-unified" class="active">Unified</button>
+              <button id="diff-mode-sbs">Side-by-Side</button>
+            </div>
+            <button id="btn-refresh-diff" class="btn sm"><span data-icon="refresh" data-size="12"></span>Refresh</button>
+          </div>
         </div>
-        <div id="diff-hunks" class="hunks"></div>
+        <div id="diff-hunks" class="hunks-wrap"></div>
       </div>
+
+      <!-- Walkthrough Tab -->
       <div id="tab-walkthrough" class="ed-pane">
-        <div class="pane-head row">
-          <span id="wt-title">Walkthrough Artifact</span>
-          <span class="dim">Auto-saved to .forge/walkthroughs/</span>
+        <div class="code-bar">
+          <span id="wt-title" class="crumbs"><span class="cur">Walkthrough</span></span>
+          <button id="btn-copy-wt" class="btn sm ghost"><span data-icon="copy" data-size="12"></span>Copy Markdown</button>
         </div>
-        <pre id="walkthrough-view" class="markdown-view">Run a task or pick a session from History to inspect its Walkthrough report.</pre>
+        <div class="md-scroll">
+          <div id="walkthrough-view" class="md-body"></div>
+        </div>
       </div>
+
+      <!-- Parallel Worktrees Tab -->
       <div id="tab-parallel" class="ed-pane">
-        <div class="pane-head">Parallel Multi-Task Runs (Isolated Git Worktrees)</div>
-        <p class="dim" style="padding:0 12px">Enter 1 task per line (up to 5 tasks run concurrently in isolated worktrees).</p>
-        <div style="padding:0 12px">
-          <textarea id="parallel-input" class="textarea" rows="5" placeholder="Add edge-case test for empty string in utils.py&#10;Fix type hint mismatch in parser.py"></textarea>
-          <button id="btn-run-parallel" class="primary" style="margin-top:8px">Run Parallel Tasks</button>
+        <div class="code-bar">
+          <span class="crumbs"><span class="cur">Parallel Worktree Tasks</span></span>
+          <span class="dim">2–5 isolated git worktrees running concurrently</span>
         </div>
-        <div id="parallel-results" class="hunks" style="margin-top:10px"></div>
+        <div style="padding:16px 20px;overflow-y:auto;flex:1">
+          <div class="git-card" style="padding:12px">
+            <label class="label" style="margin-top:0">Tasks (one per line, max 5)</label>
+            <textarea id="parallel-input" class="textarea" rows="5" placeholder="Add edge-case tests for empty input in parser.py&#10;Tighten type hints in utils.py"></textarea>
+            <div class="row" style="margin-top:4px;justify-content:flex-end">
+              <button id="btn-run-parallel" class="btn primary"><span data-icon="bolt" data-size="13"></span>Launch Parallel Worktrees</button>
+            </div>
+          </div>
+          <div id="parallel-results" style="margin-top:14px;display:flex;flex-direction:column;gap:10px"></div>
+        </div>
       </div>
+
+      <!-- Rules & Memory Tab -->
       <div id="tab-rules" class="ed-pane">
-        <div class="pane-head row">
-          <span>Project Rules & Durable Memory</span>
-          <button id="btn-save-rules" class="btn-sm">Save</button>
+        <div class="code-bar">
+          <span class="crumbs"><span class="cur">Project Rules &amp; Durable Memory</span></span>
+          <button id="btn-save-rules" class="btn sm primary"><span data-icon="check" data-size="12"></span>Save Changes</button>
         </div>
-        <div style="padding:12px;display:flex;flex-direction:column;gap:10px">
-          <label class="label">.forge/memory.md</label>
-          <textarea id="memory-editor" class="textarea" rows="8"></textarea>
-          <label class="label">AGENTS.md</label>
-          <textarea id="agents-editor" class="textarea" rows="8"></textarea>
+        <div style="padding:16px 20px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:12px;max-width:860px">
+          <div>
+            <label class="label" style="margin-top:0">.forge/memory.md (loaded by ContextAssembler)</label>
+            <textarea id="memory-editor" class="textarea" rows="8" placeholder="Durable repo notes, test commands, conventions…"></textarea>
+          </div>
+          <div>
+            <label class="label">AGENTS.md (repository rules)</label>
+            <textarea id="agents-editor" class="textarea" rows="9" placeholder="Architecture rules, forbidden edits, style notes…"></textarea>
+          </div>
         </div>
       </div>
     </section>
 
+    <div id="split-right" class="splitter" title="Drag to resize"></div>
+
     <!-- Right Agent Panel -->
-    <aside class="agent-panel">
-      <div class="pane-head row">
-        <span>Agent Timeline</span>
+    <aside id="agent-panel" class="agent-panel">
+      <div class="agent-head">
+        <span class="row" style="gap:6px"><span data-icon="sparkles" data-size="14" style="color:var(--accent)"></span>Forge Agent</span>
         <span id="run-status" class="status-pill idle">IDLE</span>
       </div>
-      <div id="plan-card" class="card hidden">
-        <div class="card-title">Review Plan Before Editing</div>
+
+      <!-- Plan Approval Card -->
+      <div id="plan-card" class="action-card hidden">
+        <div class="action-title"><span data-icon="doc" data-size="13"></span>Review Plan Before Editing</div>
         <div id="plan-summary" class="dim"></div>
         <textarea id="plan-steps-edit" class="textarea" rows="5"></textarea>
-        <div class="row gap-sm" style="margin-top:6px">
-          <button id="btn-approve-plan" class="primary full">Approve & Proceed</button>
-          <button id="btn-reject-plan" class="warn full">Cancel</button>
+        <div class="row">
+          <button id="btn-approve-plan" class="btn primary" style="flex:1"><span data-icon="check" data-size="12"></span>Approve &amp; Proceed</button>
+          <button id="btn-reject-plan" class="btn danger"><span data-icon="x" data-size="12"></span>Cancel</button>
         </div>
       </div>
-      <div id="approval-card" class="card hidden">
-        <div class="card-title">Command Approval Needed</div>
-        <pre id="approval-cmd" class="mini-code"></pre>
+
+      <!-- Interactive Approval Inbox -->
+      <div id="approval-card" class="action-card hidden">
+        <div class="action-title"><span data-icon="shield" data-size="13"></span>Command Approval Required</div>
+        <pre id="approval-cmd" class="mini-pre"></pre>
         <div id="approval-reason" class="dim"></div>
-        <div class="row gap-sm" style="margin-top:6px">
-          <button class="btn-sm primary apr-btn" data-decision="once">Allow Once</button>
-          <button class="btn-sm apr-btn" data-decision="session">Session</button>
-          <button class="btn-sm warn apr-btn" data-decision="deny">Deny</button>
+        <div class="row">
+          <button class="btn sm ok apr-btn" data-decision="once" style="flex:1">Allow Once</button>
+          <button class="btn sm apr-btn" data-decision="session" style="flex:1">Session</button>
+          <button class="btn sm danger apr-btn" data-decision="deny">Deny</button>
         </div>
       </div>
-      <div id="timeline" class="timeline"></div>
-      <div class="composer">
-        <div id="context-chips" class="chips"></div>
-        <textarea id="task-input" class="textarea" rows="3" placeholder="Describe your task... (use +@file button to attach context)"></textarea>
-        <input id="verify-input" class="input" placeholder="Optional verify command (e.g. pytest -q)" style="margin-top:6px" />
-        <div class="row gap-sm" style="margin-top:6px;align-items:center">
-          <label class="check"><input type="checkbox" id="chk-approve-plan" checked /> Plan Gate</label>
-          <button id="btn-add-chip" class="ghost" title="Attach open file">+@file</button>
-          <button id="btn-plan-only" class="ghost">Plan Only</button>
-          <button id="btn-run" class="primary">Run</button>
-          <button id="btn-cancel" class="warn hidden">Stop</button>
+
+      <!-- Conversation / Timeline -->
+      <div id="timeline" class="timeline">
+        <div id="welcome-view" class="welcome">
+          <div class="welcome-logo"><span data-icon="forge" data-size="22"></span></div>
+          <h3>What should we build or fix?</h3>
+          <p>Plan, approve, apply atomic patches, and verify with real deterministic checks — locally on your machine.</p>
+          <div class="starter-grid">
+            <button class="starter-card" data-prompt="Run pytest, identify any failing tests, apply a minimal fix, and verify they pass.">
+              <strong><span data-icon="wrench" data-size="12" style="color:var(--ok)"></span>Fix Failing Tests</strong>
+              <span>Diagnose &amp; repair failures</span>
+            </button>
+            <button class="starter-card" data-prompt="Review the current git diff for bugs, edge cases, and security issues without editing files." data-mode="ask">
+              <strong><span data-icon="diff" data-size="12" style="color:var(--accent)"></span>Review Git Diff</strong>
+              <span>Read-only audit of changes</span>
+            </button>
+            <button class="starter-card" data-prompt="Explain the architecture of this repository and list the main entrypoints." data-plan="1">
+              <strong><span data-icon="book" data-size="12" style="color:var(--accent-2)"></span>Explain Repo</strong>
+              <span>Map key modules &amp; flow</span>
+            </button>
+            <button class="starter-card" data-prompt="Add focused unit tests covering edge cases for the most recently modified module.">
+              <strong><span data-icon="check" data-size="12" style="color:var(--warn)"></span>Add Unit Tests</strong>
+              <span>Cover gaps &amp; verify green</span>
+            </button>
+          </div>
         </div>
-        <div id="steer-row" class="row gap-sm hidden" style="margin-top:6px">
-          <input id="steer-input" class="input" placeholder="Live steer while running..." />
-          <button id="btn-steer" class="btn-sm">Steer</button>
+      </div>
+
+      <!-- Floating Rounded Composer -->
+      <div class="composer-wrap">
+        <div class="composer-box">
+          <div id="context-chips" class="chips"></div>
+          <textarea id="task-input" class="composer-input" rows="2" placeholder="Ask Forge to edit, fix, plan, or verify… (Ctrl+Enter to run)"></textarea>
+          <input id="verify-input" class="composer-verify" placeholder="Optional verify command (e.g. pytest -q)" />
+          <div class="composer-bar">
+            <select id="mode-select" class="mini-select" title="Execution mode">
+              <option value="edit">edit</option>
+              <option value="ask">ask</option>
+              <option value="auto">auto</option>
+            </select>
+            <select id="sandbox-select" class="mini-select" title="Sandbox backend"></select>
+            <label class="gate-pill" title="Pause after PLAN to approve or edit before coding"><input type="checkbox" id="chk-approve-plan" checked />Plan Gate</label>
+            <button id="btn-add-chip" class="btn sm ghost" title="Attach active file"><span data-icon="at" data-size="12"></span></button>
+            <button id="btn-plan-only" class="btn sm ghost" title="Generate plan only">Plan</button>
+            <button id="btn-run" class="send-btn" title="Run (Ctrl+Enter)"><span data-icon="arrowUp" data-size="15"></span></button>
+            <button id="btn-cancel" class="send-btn stop hidden" title="Stop Run"><span data-icon="stop" data-size="13"></span></button>
+          </div>
+        </div>
+        <div id="steer-row" class="row hidden" style="margin-top:7px">
+          <input id="steer-input" class="input" placeholder="Steer active run mid-turn…" />
+          <button id="btn-steer" class="btn sm primary"><span data-icon="send" data-size="12"></span>Steer</button>
         </div>
       </div>
     </aside>
@@ -180,49 +295,92 @@
 
   <!-- Terminal Drawer -->
   <section id="terminal-drawer" class="drawer hidden">
-    <div class="pane-head row">
-      <span>Integrated Local Terminal (Policy-Gated, Sanitized Env)</span>
-      <button id="btn-close-terminal" class="btn-sm">Close</button>
+    <div class="drawer-head">
+      <span class="row"><span data-icon="terminal" data-size="13" style="color:var(--accent)"></span>Local Terminal <span class="dim">· Policy-gated · Sanitized env</span></span>
+      <div class="row">
+        <button id="btn-clear-terminal" class="btn sm ghost">Clear</button>
+        <button id="btn-close-terminal" class="btn sm ghost"><span data-icon="x" data-size="13"></span></button>
+      </div>
     </div>
-    <pre id="term-output" class="term-output">Ready. Commands run inside the repository with Forge's sanitized environment.</pre>
-    <div class="row" style="padding:8px">
-      <input id="term-input" class="input mono" placeholder="e.g. git status  or  pytest -q" />
-      <button id="btn-term-run" class="btn-sm">Run</button>
+    <pre id="term-output" class="term-out">Ready. Enter a command below (e.g. git status, pytest -q, ruff check .).</pre>
+    <div class="term-bar">
+      <span class="mono" style="color:var(--accent)">❯</span>
+      <input id="term-input" class="input mono" placeholder="Type command and press Enter…" />
+      <button id="btn-term-run" class="btn sm primary">Run</button>
     </div>
   </section>
 
-  <!-- Settings Modal -->
-  <div id="settings-modal" class="modal hidden">
-    <div class="modal-box">
-      <div class="row pane-head">
-        <span>Settings & Provider Onboarding (Keys Stay Local in .env)</span>
-        <button id="btn-close-settings" class="btn-sm">Close</button>
+  <!-- Unified Command Palette (Ctrl+K / Ctrl+P) -->
+  <div id="palette-modal" class="modal top hidden">
+    <div class="palette-box">
+      <div class="palette-input-wrap">
+        <span data-icon="search" data-size="15"></span>
+        <input id="palette-input" class="palette-input" placeholder="Search files or type a command…" autocomplete="off" />
+        <kbd>Esc</kbd>
       </div>
-      <div id="provider-badges" class="chips" style="padding:10px 12px 0"></div>
-      <div class="modal-body">
-        <label class="label">GROQ_API_KEY</label><input id="set-groq" class="input" type="password" placeholder="Leave blank to keep existing" />
-        <label class="label">GEMINI_API_KEY</label><input id="set-gemini" class="input" type="password" placeholder="Leave blank to keep existing" />
-        <label class="label">OPENROUTER_API_KEY</label><input id="set-openrouter" class="input" type="password" placeholder="Leave blank to keep existing" />
-        <label class="label">OPENAI_API_KEY</label><input id="set-openai" class="input" type="password" placeholder="Leave blank to keep existing" />
-        <label class="label">ANTHROPIC_API_KEY</label><input id="set-anthropic" class="input" type="password" placeholder="Leave blank to keep existing" />
-        <label class="label">OLLAMA_MODEL (Offline Local)</label><input id="set-ollama" class="input" placeholder="e.g. qwen2.5-coder:7b" />
-        <div class="row gap-sm" style="margin-top:10px">
-          <button id="btn-save-settings" class="primary full">Save to Local .env</button>
-        </div>
-        <div id="settings-msg" class="dim" style="margin-top:6px"></div>
-      </div>
+      <ul id="palette-list" class="palette-list"></ul>
     </div>
   </div>
 
-  <!-- Quick Open Modal (Ctrl+P) -->
-  <div id="quick-modal" class="modal hidden">
-    <div class="modal-box">
-      <input id="quick-input" class="input" placeholder="Type filename to open..." autofocus />
-      <ul id="quick-list" class="list" style="max-height:300px;margin-top:8px"></ul>
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="settings-box">
+      <div class="drawer-head" style="height:44px;padding:0 16px">
+        <span class="row" style="font-size:13px"><span data-icon="settings" data-size="15" style="color:var(--accent)"></span>Settings &amp; Onboarding</span>
+        <button id="btn-close-settings" class="btn sm ghost"><span data-icon="x" data-size="14"></span></button>
+      </div>
+      <div class="settings-body">
+        <div class="settings-nav">
+          <button class="set-nav-btn active" data-set="providers"><span data-icon="bolt" data-size="14"></span>Providers</button>
+          <button class="set-nav-btn" data-set="runtime"><span data-icon="shield" data-size="14"></span>Security &amp; Info</button>
+          <button class="set-nav-btn" data-set="shortcuts"><span data-icon="code" data-size="14"></span>Shortcuts</button>
+        </div>
+        <div class="settings-content">
+          <div id="set-providers" class="set-pane active">
+            <div class="privacy-note"><span data-icon="shield" data-size="14"></span>API keys are stored only in your local <code>.env</code> and never returned over HTTP.</div>
+            <div id="provider-badges" class="chips" style="margin-bottom:10px"></div>
+            <label class="label">GROQ_API_KEY</label><input id="set-groq" class="input" type="password" placeholder="Leave blank to keep existing" />
+            <label class="label">GEMINI_API_KEY</label><input id="set-gemini" class="input" type="password" placeholder="Leave blank to keep existing" />
+            <label class="label">OPENROUTER_API_KEY</label><input id="set-openrouter" class="input" type="password" placeholder="Leave blank to keep existing" />
+            <label class="label">OPENAI_API_KEY</label><input id="set-openai" class="input" type="password" placeholder="Leave blank to keep existing" />
+            <label class="label">ANTHROPIC_API_KEY</label><input id="set-anthropic" class="input" type="password" placeholder="Leave blank to keep existing" />
+            <label class="label">OLLAMA_MODEL (100% offline local)</label><input id="set-ollama" class="input" placeholder="e.g. qwen2.5-coder:7b" />
+            <div class="row" style="margin-top:14px">
+              <button id="btn-save-settings" class="btn primary">Save to Local .env</button>
+              <span id="settings-msg" class="dim"></span>
+            </div>
+          </div>
+          <div id="set-runtime" class="set-pane">
+            <h3 style="margin-top:0">Local-First Security Posture</h3>
+            <ul class="md-list" style="color:var(--text-soft);font-size:12.5px">
+              <li>Server bound strictly to <code>127.0.0.1</code> with per-launch random token &amp; CSRF origin checks.</li>
+              <li>Workspace jail blocks traversal, symlink escapes, and sensitive <code>.env</code>/key reads.</li>
+              <li>Every prompt, log, trace, and Walkthrough is redacted before saving.</li>
+              <li>Available sandboxes on this machine: <span id="info-sandboxes" class="mono"></span></li>
+              <li>Installed Forge version: <span id="info-version" class="mono"></span></li>
+            </ul>
+          </div>
+          <div id="set-shortcuts" class="set-pane">
+            <h3 style="margin-top:0">Keyboard Shortcuts</h3>
+            <table class="md-table">
+              <tbody>
+                <tr><td><kbd>Ctrl+K</kbd> / <kbd>Ctrl+P</kbd></td><td>Command Palette &amp; Quick File Open</td></tr>
+                <tr><td><kbd>Ctrl+Shift+F</kbd></td><td>Global Repo Search</td></tr>
+                <tr><td><kbd>Ctrl+`</kbd></td><td>Toggle Integrated Terminal</td></tr>
+                <tr><td><kbd>Ctrl+Enter</kbd></td><td>Run Agent Task from Composer</td></tr>
+                <tr><td><kbd>Esc</kbd></td><td>Close Modal / Palette</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
   <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/icons.js"></script>
+  <script src="/static/markdown.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

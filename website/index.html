@@ -3,68 +3,195 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Forge — Local-First, Verifiable Coding Agent</title>
+  <title>Forge — Local-First, Verifiable Coding Agent &amp; IDE</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <div class="bg-glow" aria-hidden="true"></div>
+  <div class="bg-grid" aria-hidden="true"></div>
+
   <header class="nav">
-    <div class="brand"><span class="logo">◆</span> Forge</div>
-    <nav>
+    <a class="brand" href="#">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <path d="M12 2L20 7v10l-8 5-8-5V7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+        <path d="M12 22V12M20 7l-8 5-8-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+        <circle cx="12" cy="12" r="2" fill="currentColor"/>
+      </svg>
+      <span>Forge</span>
+    </a>
+    <nav class="nav-links">
+      <a href="#preview">Workbench</a>
       <a href="#features">Features</a>
       <a href="#install">Install</a>
       <a href="#security">Security</a>
-      <a href="https://github.com/BORUTOUZUMAKI07/Forge" target="_blank" rel="noreferrer">GitHub</a>
+      <a class="gh-link" href="https://github.com/BORUTOUZUMAKI07/Forge" target="_blank" rel="noreferrer">GitHub ↗</a>
     </nav>
   </header>
 
-  <section class="hero">
-    <div class="pill">100% Free &amp; Open Source · Local-First · Pure Python</div>
-    <h1>A verifiable coding agent &amp; local IDE workbench on <span>your machine</span>.</h1>
-    <p class="sub">
-      No cloud databases. No forced subscriptions. Plan, approve, patch atomically, verify with real checks,
-      inspect side-by-side hunks, generate Markdown Walkthroughs, and push to GitHub — all locally.
-    </p>
-    <div class="cta">
-      <a class="btn primary" href="#install">Install Locally (Free)</a>
-      <a class="btn" href="https://github.com/BORUTOUZUMAKI07/Forge/releases" target="_blank" rel="noreferrer">GitHub Releases</a>
-    </div>
-    <pre class="cmd-box">uv tool install "git+https://github.com/BORUTOUZUMAKI07/Forge.git[tui]" &amp;&amp; forge web</pre>
-  </section>
+  <main>
+    <section class="hero">
+      <div class="eyebrow"><span class="pulse-dot"></span>Open Source · 100% Free &amp; Local-First · Pure Python</div>
+      <h1>The coding agent that<br /><span>only ships verified code.</span></h1>
+      <p class="subtitle">
+        A local Web IDE, desktop window, and terminal agent running directly on your PC.
+        Approve plans before editing, inspect per-hunk diffs, verify with real tests, generate
+        Markdown Walkthroughs, and push to GitHub — with zero cloud lock-in.
+      </p>
+      <div class="hero-cta">
+        <a class="btn primary" href="#install">Install Free on Your PC</a>
+        <a class="btn ghost" href="https://github.com/BORUTOUZUMAKI07/Forge/releases" target="_blank" rel="noreferrer">Releases</a>
+      </div>
+      <div class="hero-cmd">
+        <span class="prompt">❯</span>
+        <code id="hero-install-cmd">uv tool install "git+https://github.com/BORUTOUZUMAKI07/Forge.git[tui]" &amp;&amp; forge web</code>
+        <button class="copy-btn" data-copy-target="hero-install-cmd">Copy</button>
+      </div>
+    </section>
 
-  <section id="features" class="grid">
-    <article class="card"><h3>Local Web IDE &amp; Desktop</h3><p>Full dark workbench on <code>127.0.0.1</code> with file tree, Ctrl+P Quick Open, Search, Code/Diff/Walkthrough tabs, and optional <code>pywebview</code> desktop window.</p></article>
-    <article class="card"><h3>Plan → Approve → Walkthrough</h3><p>Interactive plan approval/edit gate before touching code, live mid-turn steering, and auto-saved Markdown Walkthrough artifacts with test evidence.</p></article>
-    <article class="card"><h3>Per-Hunk Diff Review &amp; GitHub</h3><p>Accept (stage) or reject (revert) individual diff hunks, switch branches, commit, and explicitly approve <code>git push</code> or <code>gh pr create</code>.</p></article>
-    <article class="card"><h3>Parallel Worktrees</h3><p>Run 2–5 isolated coding tasks simultaneously in temporary git worktrees without touching your main working tree.</p></article>
-    <article class="card"><h3>Multi-Provider + Offline Ollama</h3><p>Native tool calling &amp; streaming across Groq, Gemini, OpenRouter, OpenAI, Anthropic, and offline local Ollama — with cooldowns &amp; 413 prompt shrinking.</p></article>
-    <article class="card"><h3>MCP + LSP + Playwright</h3><p>Mount stdio/HTTP MCP servers, connect live <code>pyright</code>/<code>tsserver</code>/<code>gopls</code>/<code>rust-analyzer</code> LSPs, and run optional Playwright UI checks.</p></article>
-  </section>
+    <!-- Interactive IDE Preview Window -->
+    <section id="preview" class="preview-wrap">
+      <div class="preview-window">
+        <div class="pw-bar">
+          <div class="pw-dots"><span></span><span></span><span></span></div>
+          <div class="pw-tabs">
+            <button class="pw-tab active" data-pw="ide">IDE Workbench</button>
+            <button class="pw-tab" data-pw="diff">Diff &amp; Hunks</button>
+            <button class="pw-tab" data-pw="wt">Walkthrough</button>
+          </div>
+          <div class="pw-badge">127.0.0.1 · Token-Secured</div>
+        </div>
 
-  <section id="install" class="install-sec">
-    <h2>Install &amp; Launch in 60 Seconds</h2>
-    <div class="steps">
-      <div><strong>1. Install Forge globally:</strong><pre>uv tool install "git+https://github.com/BORUTOUZUMAKI07/Forge.git[tui]"</pre></div>
-      <div><strong>2. Check toolchain &amp; configure a provider (or local Ollama):</strong><pre>forge doctor</pre></div>
-      <div><strong>3. Open the local Web IDE, Desktop window, or Terminal UI:</strong><pre>forge web       # secure local browser workbench
-forge desktop   # native window (optional pywebview)
-forge tui       # Rich/Textual terminal UI</pre></div>
-      <div><strong>4. Optional VS Code extension:</strong><pre>cd extensions/vscode-forge &amp;&amp; npx vsce package &amp;&amp; code --install-extension forge-coding-agent-0.1.0.vsix</pre></div>
-    </div>
-  </section>
+        <div id="pw-ide" class="pw-body active">
+          <div class="pw-side">
+            <div class="pw-side-title">EXPLORER</div>
+            <div class="pw-item">▾ src/forge</div>
+            <div class="pw-item indent active">PY server.py <span class="g-m">M</span></div>
+            <div class="pw-item indent">PY loop.py</div>
+            <div class="pw-item indent">PY walkthrough.py <span class="g-u">A</span></div>
+            <div class="pw-item">▸ tests/unit</div>
+            <div class="pw-item">MD README.md</div>
+          </div>
+          <div class="pw-code">
+            <div class="pw-crumb">src / forge / agent / <strong>walkthrough.py</strong></div>
+            <pre><span class="n"> 1</span> <span class="k">def</span> <span class="f">write_walkthrough</span>(forge_dir: <span class="t">Path</span>, verdict: <span class="t">FinalVerdict</span>) -> <span class="t">Path</span>:
+<span class="n"> 2</span>     <span class="c"># Redacted, atomic Markdown proof saved after every run</span>
+<span class="n"> 3</span>     sid = <span class="f">validate_session_id</span>(verdict.session_id)
+<span class="n"> 4</span>     content = <span class="f">render_walkthrough_markdown</span>(verdict=verdict)
+<span class="n"> 5</span>     <span class="f">atomic_write_text</span>(forge_dir / <span class="s">"walkthroughs"</span> / <span class="s">f"{sid}.md"</span>, content)
+<span class="n"> 6</span>     <span class="k">return</span> forge_dir / <span class="s">"walkthroughs"</span> / <span class="s">f"{sid}.md"</span></pre>
+          </div>
+          <div class="pw-agent">
+            <div class="pw-bubble">Fix failing edge-case in billing.py and verify</div>
+            <div class="pw-step"><span class="chip-mini">PLAN</span> Approved 2 steps before editing</div>
+            <div class="pw-tool ok">✓ apply_patch · billing.py <span>14ms</span></div>
+            <div class="pw-tool ok">✓ run_command · pytest -q <span>412ms</span></div>
+            <div class="pw-verdict"><strong>VERIFIED_PASS</strong><span>All 18 checks passed · 0 repairs</span></div>
+          </div>
+        </div>
 
-  <section id="security" class="install-sec">
-    <h2>Local-First Security Model</h2>
-    <ul class="sec-list">
-      <li><strong>Strict loopback auth:</strong> <code>forge web</code> binds only to <code>127.0.0.1</code> with a random per-launch token, <code>HttpOnly; SameSite=Strict</code> cookie, and strict <code>Host</code>/<code>Origin</code> CSRF validation.</li>
-      <li><strong>Sandboxes on every OS:</strong> <code>--sandbox win-restricted</code> (Win32 Low-Integrity Restricted Token), <code>--sandbox os</code> (Linux <code>bwrap</code> / macOS <code>sandbox-exec</code>), <code>--sandbox docker</code>, and <code>--sandbox worktree</code>.</li>
-      <li><strong>Workspace jail &amp; secret redaction:</strong> Blocks <code>.env</code>/key reads, escapes, and destructive commands; masks secrets before model prompts, logs, traces, and Walkthroughs.</li>
-      <li><strong>Honest verification:</strong> <code>VERIFIED_PASS</code> is only emitted when real deterministic checks run and pass.</li>
-    </ul>
-  </section>
+        <div id="pw-diff" class="pw-body single">
+          <div class="pw-hunk">
+            <div class="pw-hunk-head">
+              <span>billing.py @@ -12,4 +12,6 @@ <em class="plus">+2</em> <em class="minus">-0</em></span>
+              <span class="pw-hunk-btns"><span class="hb ok">Accept</span><span class="hb err">Reject</span></span>
+            </div>
+            <pre><span class="ctx">  def calculate_total(price: float, qty: int) -> float:</span>
+<span class="add">+     if price &lt; 0:</span>
+<span class="add">+         raise ValueError("price must be non-negative")</span>
+<span class="ctx">      return round(price * qty, 2)</span></pre>
+          </div>
+        </div>
+
+        <div id="pw-wt" class="pw-body single">
+          <div class="pw-wt">
+            <h4>Forge Walkthrough — <code>sess_83804c0a8711</code></h4>
+            <p><span class="hb ok">VERIFIED_PASS</span> · <code>python -m pytest -q</code> passed in <code>0.92s</code> · 0 repairs</p>
+            <ul>
+              <li><strong>Root cause:</strong> Missing negative-price validation allowed invalid totals.</li>
+              <li><strong>Change:</strong> Atomic 2-line guard in <code>billing.py</code> with CRLF/BOM preservation.</li>
+              <li><strong>Evidence:</strong> Full redacted trace &amp; diff saved under <code>.forge/walkthroughs/</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bento Features -->
+    <section id="features" class="section">
+      <h2>Everything you expect from a modern coding agent — locally.</h2>
+      <div class="bento">
+        <article class="card wide">
+          <div class="card-tag">IDE WORKBENCH</div>
+          <h3>Browser IDE &amp; optional native desktop window</h3>
+          <p>Collapsible folder tree, syntax-highlighted code viewer, <code>Ctrl+K</code> command palette, unified &amp; side-by-side diffs with per-hunk Accept/Reject, integrated terminal, and Dark/Light themes — zero external CDNs.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">CONTROL</div>
+          <h3>Plan → Approve → Walkthrough</h3>
+          <p>Edit and approve plans before code changes, steer runs mid-turn, and review rich Markdown Walkthrough reports after every session.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">PARALLEL</div>
+          <h3>Isolated git worktrees</h3>
+          <p>Launch 2–5 independent tasks simultaneously in temporary worktrees without clobbering your main branch.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">MODELS</div>
+          <h3>Multi-provider + offline Ollama</h3>
+          <p>Groq, Gemini, OpenRouter, OpenAI, Anthropic, and local Ollama — with automatic fallback, cooldowns, and adaptive HTTP 413 prompt shrinking.</p>
+        </article>
+        <article class="card">
+          <div class="card-tag">EXTENSIBLE</div>
+          <h3>MCP, live LSP, embeddings &amp; Playwright</h3>
+          <p>Mount stdio/HTTP MCP servers, auto-connect <code>pyright</code>, <code>typescript-language-server</code>, <code>gopls</code>, and <code>rust-analyzer</code>, search via SQLite local embeddings, and run optional Chromium visual checks.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Tabbed Install Section -->
+    <section id="install" class="section">
+      <h2>Install in 60 seconds</h2>
+      <div class="install-card">
+        <div class="install-tabs">
+          <button class="inst-tab active" data-inst="win">Windows (PowerShell)</button>
+          <button class="inst-tab" data-inst="unix">macOS / Linux</button>
+          <button class="inst-tab" data-inst="vscode">VS Code Extension</button>
+        </div>
+        <div id="inst-win" class="inst-pane active">
+          <div class="code-row"><code id="c-win">uv tool install "git+https://github.com/BORUTOUZUMAKI07/Forge.git[tui]"
+forge doctor
+forge web</code><button class="copy-btn" data-copy-target="c-win">Copy</button></div>
+        </div>
+        <div id="inst-unix" class="inst-pane">
+          <div class="code-row"><code id="c-unix">uv tool install "git+https://github.com/BORUTOUZUMAKI07/Forge.git[tui]"
+forge doctor
+forge desktop</code><button class="copy-btn" data-copy-target="c-unix">Copy</button></div>
+        </div>
+        <div id="inst-vscode" class="inst-pane">
+          <div class="code-row"><code id="c-vsc">cd extensions/vscode-forge
+npx @vscode/vsce package
+code --install-extension forge-coding-agent-0.1.0.vsix</code><button class="copy-btn" data-copy-target="c-vsc">Copy</button></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Security Strip -->
+    <section id="security" class="section">
+      <h2>Local-first security by default</h2>
+      <div class="sec-grid">
+        <div class="sec-item"><strong>Loopback CSRF Guard</strong><span><code>127.0.0.1</code> only, random per-launch token, <code>HttpOnly; SameSite=Strict</code> cookie, strict <code>Host</code>/<code>Origin</code> checks.</span></div>
+        <div class="sec-item"><strong>OS &amp; Container Sandboxes</strong><span>Win32 Low-Integrity Restricted Token, Linux/WSL2 <code>bwrap</code>, macOS <code>sandbox-exec</code>, Docker, and git worktrees.</span></div>
+        <div class="sec-item"><strong>Secret Redaction &amp; Jail</strong><span><code>.env</code>/key files blocked from model tools; keys masked before prompts, logs, traces, and Walkthroughs.</span></div>
+        <div class="sec-item"><strong>Honest Verdicts Only</strong><span><code>VERIFIED_PASS</code> requires real deterministic checks passing — never fabricated success.</span></div>
+      </div>
+    </section>
+  </main>
 
   <footer class="footer">
-    <span>MIT License · Built with 100% pure Python</span>
-    <a href="https://github.com/BORUTOUZUMAKI07/Forge" target="_blank" rel="noreferrer">Source on GitHub</a>
+    <span>MIT License · Built with 100% pure Python · Zero telemetry</span>
+    <a href="https://github.com/BORUTOUZUMAKI07/Forge" target="_blank" rel="noreferrer">github.com/BORUTOUZUMAKI07/Forge</a>
   </footer>
+
+  <script src="app.js"></script>
 </body>
 </html>
