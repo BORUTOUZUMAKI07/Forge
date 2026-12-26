@@ -56,6 +56,8 @@ def test_parse_retry_after_header_and_body_hints() -> None:
 
 def test_classify_provider_error() -> None:
     assert classify_provider_error(429, "quota exceeded") == "quota"
+    assert classify_provider_error(429, "Rate limit exceeded: free-models-per-day") == "quota"
+    assert classify_provider_error(429, "Rate limit reached on tokens per day (TPD)") == "quota"
     assert classify_provider_error(429, "rate limit reached") == "rate_limit"
     assert classify_provider_error(404, "model not found for account") == "model_not_found"
     assert classify_provider_error(401, "unauthorized") == "auth"

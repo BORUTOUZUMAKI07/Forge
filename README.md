@@ -24,7 +24,7 @@ Local-first, free-first, verifiable terminal coding agent built with an explicit
 flowchart TD
     CLI["Typer + Rich CLI"] --> Loop["AgentRunner (Explicit State Machine)"]
     Loop --> Ctx["Context Engine (Repo Map + Search + Ranking + Compaction)"]
-    Loop --> GW["Model Gateway (Groq -> Gemini -> OpenRouter -> Ollama)"]
+    Loop --> GW["Model Gateway (Groq -> Gemini -> OpenRouter -> OpenAI -> Anthropic -> Ollama)"]
     GW --> Budget["Budget Guard (Steps / Repairs / Time / Tokens / Cost)"]
     Loop --> Tools["Typed Tool Runtime (FS / Search / Atomic Patch / Shell / Git)"]
     Tools --> Safety["Safety Layer (Workspace Jail + Command Policy + Redaction)"]
@@ -165,7 +165,7 @@ forge clean --repo .
   - `FAILED`: required checks ran and at least one failed.
   - `UNVERIFIED`: no runnable check was found, executables were missing, or checks did not execute.
 - `forge eval --suite tasks/` executes YAML tasks in isolated temporary git repositories and reports measured metrics only. Use `--offline` for deterministic CI replay (`mode: offline_scripted`, NOT a live LLM benchmark). If a provider does not report cost, cost is labeled `not measured`.
-- Latest local measured 20-task snapshot (`forge eval --suite tasks/ --provider-error-retries 2 --json`): **20/20 matched** (`pass_rate: 1.0`, `provider_unavailable: 0`, `provider_retries: 0`, avg wall time `15.598s`, avg repairs `0.1`, avg tokens `7786.1`, avg cost USD `not measured`). The 20-task Python suite (`tasks/*.yaml`) spans `toy_repo_fail`, `toy_repo_pass`, `real_mini_pkg`, `no_tests_repo`, and `real_service_pkg` (16 `VERIFIED_PASS`, 2 `UNVERIFIED`, 2 `BUDGET_HIT`). Live results depend on external provider availability/quotas; CI runs mocked tests and `forge eval --suite tasks/ --offline`.
+- Latest measured live 20-task snapshot (`5f232f6`, `forge eval --suite tasks/ --json` under fresh daily quotas): **19/20 matched** (`pass_rate: 0.95`, `provider_unavailable: 0`, `provider_retries: 0`, avg wall time `22.195s`, avg repairs `0.0`, avg tokens `17688.0`, avg cost USD `0.0` where reported / `not measured` when omitted). On `ec5d3b1`, the single prior failure (`pkg_mypy_clean`) passed live (**1/1 `VERIFIED_PASS`**, `11.403s`, `14954` tokens, `0` retries); a fresh contiguous 20-task snapshot on fresh daily quota has not yet been re-measured (the same-day re-run hit daily free-tier `quota` caps cleanly and completed in `3m07s` with `2/20` matched, `18` `provider_unavailable`). The 20-task Python suite (`tasks/*.yaml`) spans `toy_repo_fail`, `toy_repo_pass`, `real_mini_pkg`, `no_tests_repo`, and `real_service_pkg` (16 `VERIFIED_PASS`, 2 `UNVERIFIED`, 2 `BUDGET_HIT`). Live results depend on external provider availability/quotas; CI runs mocked tests and `forge eval --suite tasks/ --offline`.
 
 ## Local Storage
 
@@ -177,12 +177,14 @@ All runtime state stays in `.forge/` inside the target repo:
 
 See [docs/architecture.md](docs/architecture.md), [docs/security.md](docs/security.md), [docs/runbook.md](docs/runbook.md), and [CHANGELOG.md](CHANGELOG.md).
 
-## Limitations
+## Limitations & Inherent Boundaries
 
-- Coding quality depends directly on the configured model (free-tier models vary and enforce rate limits).
-- Patch application requires valid standard unified diff hunks matching current file context.
-- No web UI, no multi-user auth, no cloud sandbox.
-- Windows and POSIX shell differences apply when writing custom `--verify` commands.
+- **Backing model limits:** Final multi-file refactor quality and latency depend directly on the configured LLM (free-tier models vary and enforce RPM/TPM/daily quotas).
+- **Windows OS sandbox:** Windows has no unprivileged kernel equivalent to Linux `bwrap` or macOS `sandbox-exec`. `--sandbox os` fails closed (exit `5`) on native Windows; use `--sandbox docker`, `--sandbox worktree`, or WSL2 Ubuntu `bwrap` for untrusted repos.
+- **Compound shell commands:** Redirections, pipes, subshells, and shell builtins still run through policy-gated `shell=True`.
+- **Non-Python AST depth:** Pure-Python polyglot indexing is lexical/scope-tracked rather than a full compiler AST; external LSP servers fill in full semantics when installed on `PATH`.
+- **Patch format:** Patch application requires valid standard unified diff hunks matching current file context.
+- **Product category (by design):** Single-user, local-first CLI/TUI agent — no web/desktop/mobile app, no IDE fork/inline ghost-text, no multi-user auth, and no hosted cloud sandbox/queue.
 
 ## Troubleshooting
 

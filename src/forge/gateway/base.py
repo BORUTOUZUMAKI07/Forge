@@ -77,7 +77,19 @@ def classify_provider_error(status: int, body_snippet: str) -> str:
     """Return a concise machine-readable error classification (never echoes secrets)."""
     lowered = body_snippet.lower()
     if status == 429:
-        if "quota" in lowered or "insufficient_quota" in lowered:
+        if any(
+            marker in lowered
+            for marker in (
+                "quota",
+                "insufficient_quota",
+                "free-models-per-day",
+                "free_daily_limit",
+                "tokens per day",
+                "requests per day",
+                "daily limit",
+                "per-day",
+            )
+        ):
             return "quota"
         return "rate_limit"
     if status == 402:
