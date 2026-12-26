@@ -68,6 +68,11 @@ def _read_handle_bounded(
                 total -= len(bucket.pop(0))
 
 
+def _win_last_error() -> int:
+    fn = getattr(ctypes, "get_last_error", None)
+    return int(fn()) if callable(fn) else 0
+
+
 def _create_low_il_token(advapi32: Any, kernel32: Any) -> tuple[Any, Any, Any]:
     """Create a restricted primary token lowered to Low Integrity (S-1-16-4096)."""
     from ctypes import wintypes
@@ -82,7 +87,7 @@ def _create_low_il_token(advapi32: Any, kernel32: Any) -> tuple[Any, Any, Any]:
     if not advapi32.OpenProcessToken(
         kernel32.GetCurrentProcess(), _TOKEN_ACCESS, ctypes.byref(h_tok)
     ):
-        err = ctypes.get_last_error()
+        err = _win_last_error()
         raise ForgeError(f"Win32 OpenProcessToken failed (error {err}).")
 
     h_restricted = wintypes.HANDLE()
@@ -91,17 +96,17 @@ def _create_low_il_token(advapi32: Any, kernel32: Any) -> tuple[Any, Any, Any]:
         if not advapi32.CreateRestrictedToken(
             h_tok, _DISABLE_MAX_PRIVILEGE, 0, None, 0, None, 0, None, ctypes.byref(h_restricted)
         ):
-            err = ctypes.get_last_error()
+            err = _win_last_error()
             raise ForgeError(f"Win32 CreateRestrictedToken failed (error {err}).")
         if not advapi32.ConvertStringSidToSidW(_LOW_INTEGRITY_SID, ctypes.byref(p_sid)):
-            err = ctypes.get_last_error()
+            err = _win_last_error()
             raise ForgeError(f"Win32 ConvertStringSidToSidW failed (error {err}).")
         tml = _TokenMandatoryLabel(_SidAndAttributes(p_sid, _SE_GROUP_INTEGRITY))
         sid_len = advapi32.GetLengthSid(p_sid)
         if not advapi32.SetTokenInformation(
             h_restricted, _TOKEN_INTEGRITY_LEVEL, ctypes.byref(tml), ctypes.sizeof(tml) + sid_len
         ):
-            err = ctypes.get_last_error()
+            err = _win_last_error()
             raise ForgeError(f"Win32 SetTokenInformation(LowIL) failed (error {err}).")
         return h_tok, h_restricted, p_sid
     except Exception:
