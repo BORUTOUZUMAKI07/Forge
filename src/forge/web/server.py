@@ -1293,6 +1293,20 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
     return _Handler
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that suppresses noisy tracebacks on benign client disconnects."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        import sys
+
+        exc = sys.exc_info()[1]
+        if isinstance(
+            exc, ConnectionAbortedError | ConnectionResetError | BrokenPipeError | TimeoutError
+        ):
+            return
+        super().handle_error(request, client_address)
+
+
 class ForgeWebServer:
     """Loopback-only local Web IDE server bound strictly to `127.0.0.1`."""
 
@@ -1303,7 +1317,9 @@ class ForgeWebServer:
         self._stop_event = threading.Event()
         self._serving = False
         handler_cls = _make_handler(self)
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
+        self._httpd: ThreadingHTTPServer = _QuietThreadingHTTPServer(
+            ("127.0.0.1", port), handler_cls
+        )
         self.port = int(self._httpd.server_address[1])
 
     @property

@@ -253,3 +253,19 @@ def test_scale_1000_file_tree_and_code_index(tmp_path: Path) -> None:
         assert hits
     idx_elapsed = time.perf_counter() - t1
     assert idx_elapsed < 30.0
+
+
+def test_quiet_http_server_suppresses_benign_disconnects(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    srv = ForgeWebServer(repo_root=tmp_path, port=0)
+    try:
+        try:
+            raise ConnectionAbortedError(10053, "aborted by host")
+        except ConnectionAbortedError:
+            srv._httpd.handle_error(None, ("127.0.0.1", 12345))
+        captured = capsys.readouterr()
+        assert "Traceback" not in captured.err
+        assert "10053" not in captured.err
+    finally:
+        srv.shutdown()
