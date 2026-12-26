@@ -1074,6 +1074,25 @@ class AgentRunner:
                                 history_entries.append(f"EDIT PARSE ERROR: {latest_error}")
                                 if parse_retries < 1:
                                     parse_retries += 1
+                                    if use_native:
+                                        if not resp.text.strip():
+                                            reminder = (
+                                                "Your previous response was empty and included no tool calls. "
+                                                "Respond with either a tool call or a single valid JSON object "
+                                                'matching the action schema (e.g. {"action": "verify", '
+                                                '"summary": "run verification checks"} or '
+                                                '{"action": "apply_patch", ...}).'
+                                            )
+                                        else:
+                                            reminder = (
+                                                "Your previous response could not be parsed as a valid "
+                                                f"action JSON ({latest_error[:200]}). Respond with either "
+                                                "a tool call or a single valid JSON object matching the "
+                                                "action schema."
+                                            )
+                                        native_messages.append(
+                                            Message(role="user", content=reminder)
+                                        )
                                     compacted = make_compacted()
                                     guard.consume_step()
                                     continue

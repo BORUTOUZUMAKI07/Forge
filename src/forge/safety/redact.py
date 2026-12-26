@@ -75,6 +75,28 @@ _SENSITIVE_KEY_SUBSTRINGS = (
     "session_id",
 )
 
+# Exact lowercase keys representing non-secret numeric LLM usage counts.
+_NUMERIC_TOKEN_COUNT_KEYS: frozenset[str] = frozenset(
+    {
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "max_tokens",
+        "max_prompt_tokens",
+        "max_completion_tokens",
+        "max_tokens_per_run",
+        "tokens_used",
+        "token_count",
+        "prompt_token_count",
+        "candidates_token_count",
+        "total_token_count",
+    }
+)
+
 
 def is_sensitive_key(key: str) -> bool:
     """Return True if a dict/env key name looks sensitive."""
@@ -126,9 +148,16 @@ class Redactor:
 
     def redact_obj(self, value: Any, *, key_name: str | None = None) -> Any:
         """Recursively redact secrets from JSON-like nested objects."""
+        is_numeric_token_count = (
+            key_name is not None
+            and key_name.lower() in _NUMERIC_TOKEN_COUNT_KEYS
+            and isinstance(value, int | float)
+            and not isinstance(value, bool)
+        )
         if (
             key_name
             and is_sensitive_key(key_name)
+            and not is_numeric_token_count
             and value not in (None, "", b"")
             and (
                 isinstance(value, str | bytes | bytearray)

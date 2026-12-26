@@ -38,3 +38,25 @@ def test_redacts_nested_objects_and_private_keys() -> None:
     assert out["api_key"] == REDACTED
     assert out["safe_count"] == 42
     assert f"BEGIN {pem_kind.rstrip('-')}" not in out["nested"][0]["note"]
+
+
+def test_preserves_numeric_token_counts_but_redacts_secret_tokens() -> None:
+    redactor = Redactor()
+    data = {
+        "prompt_tokens": 1200,
+        "completion_tokens": 345,
+        "total_tokens": 1545,
+        "prompt_tokens_str": "sk-" + "not-a-count-1234567890",
+        "access_token": "secret_value_abc",
+        "auth_token": 987654,
+        "nested": {"total_tokens": 42, "prompt_tokens": "should_redact"},
+    }
+    out = redactor.redact_obj(data)
+    assert out["prompt_tokens"] == 1200
+    assert out["completion_tokens"] == 345
+    assert out["total_tokens"] == 1545
+    assert out["prompt_tokens_str"] == REDACTED
+    assert out["access_token"] == REDACTED
+    assert out["auth_token"] == REDACTED
+    assert out["nested"]["total_tokens"] == 42
+    assert out["nested"]["prompt_tokens"] == REDACTED

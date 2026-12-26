@@ -396,3 +396,101 @@ def test_gemini_preserves_thought_signature_roundtrip() -> None:
     model_parts = seen_payloads[0]["contents"][1]["parts"]
     assert model_parts[0]["thoughtSignature"] == "sig_abc123"
     prov.close()
+
+
+def test_native_edit_empty_response_appends_reminder_and_recovers(tmp_path: Path) -> None:
+    from forge.types import Message, VerdictStatus
+    from forge.verify.runner import Verifier
+
+    seen_calls: list[list[Message]] = []
+
+    class _FakeGW:
+        def __init__(self) -> None:
+            self.budget_guard: Any = None
+            self.edit_calls = 0
+
+        def has_tool_capable_provider(self) -> bool:
+            return True
+
+        def configured_providers(self) -> list[str]:
+            return ["fake"]
+
+        def count_tokens(self, text: str, model: str = "") -> int:
+            return len(text) // 4
+
+        def complete(self, messages: Any, **kwargs: Any) -> ModelResponse:
+            return ModelResponse(
+                provider="fake",
+                model="fake-m",
+                text='{"action": "plan", "summary": "verify repo", "plan": ["Verify"], "verify_command": "pytest -q"}',
+                total_tokens=10,
+            )
+
+        def complete_stream(self, messages: Any, **kwargs: Any) -> ModelResponse:
+            return self.complete(messages, **kwargs)
+
+        def complete_with_tools(
+            self, messages: list[Message], tool_specs: Any, **kwargs: Any
+        ) -> tuple[ModelResponse, list[Any]]:
+            seen_calls.append(list(messages))
+            self.edit_calls += 1
+            if self.edit_calls == 1:
+                return (
+                    ModelResponse(provider="fake", model="fake-m", text="", total_tokens=10),
+                    [],
+                )
+            return (
+                ModelResponse(
+                    provider="fake",
+                    model="fake-m",
+                    text='{"action": "verify", "summary": "run verification"}',
+                    total_tokens=10,
+                ),
+                [],
+            )
+
+        def close(self) -> None:
+            pass
+
+    class _PassVerifier(Verifier):
+        def run(self, repo_root: Path, **kwargs: Any) -> Any:
+            from forge.types import CommandExecution, VerificationCheck, VerificationResult
+
+            return VerificationResult(
+                status=VerdictStatus.VERIFIED_PASS,
+                reason="ok",
+                checks=[
+                    VerificationCheck(
+                        command="pytest -q",
+                        passed=True,
+                        exit_code=0,
+                        duration_ms=1,
+                        output_tail="1 passed",
+                        execution=CommandExecution(
+                            command="pytest -q",
+                            cwd=str(repo_root),
+                            exit_code=0,
+                            stdout_tail="1 passed",
+                            stderr_tail="",
+                            combined_tail="1 passed",
+                            duration_ms=1,
+                        ),
+                    )
+                ],
+            )
+
+    gw = _FakeGW()
+    runner = AgentRunner(
+        config=ForgeConfig(use_native_tools=True, max_steps=10),
+        repo_root=tmp_path,
+        gateway=gw,  # type: ignore[arg-type]
+        verifier=_PassVerifier(),
+    )
+    try:
+        verdict = runner.run("check repo", mode=RunMode.EDIT, verify_command="pytest -q")
+    finally:
+        runner.close()
+
+    assert verdict.status == VerdictStatus.VERIFIED_PASS, verdict.reason
+    assert len(seen_calls) == 2
+    assert "empty and included no tool calls" in seen_calls[1][-1].content
