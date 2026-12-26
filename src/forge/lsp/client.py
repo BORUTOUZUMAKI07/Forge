@@ -289,7 +289,7 @@ class LSPClient:
             init_params: dict[str, Any] = {
                 "processId": None,
                 "rootUri": self.root_path.as_uri(),
-                "capabilities": {},
+                "capabilities": {"textDocument": {"publishDiagnostics": {}}},
             }
             if any("typescript-language-server" in str(c).lower() for c in self.command):
                 ts_lib = self._detect_tsserver_path()

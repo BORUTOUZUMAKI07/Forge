@@ -123,3 +123,23 @@ def test_win_restricted_sandbox_blocks_medium_il_write(tmp_path: Path) -> None:
     # Workdir escape must be rejected before spawning any process.
     with pytest.raises(ForgeError, match="escapes repo root"):
         sb.run("echo hi", workdir_rel=f"..{os.sep}outside")
+
+
+def test_planner_fallback_extracts_clean_summary_from_truncated_json() -> None:
+    from forge.agent.planner import _extract_fallback_plan
+
+    truncated = (
+        '{\n  "action": "tool_calls",\n'
+        '  "summary": "Running pytest on tests/unit/test_redact.py.",\n'
+        '  "plan": ["Execute pytest"],\n  "tool_calls": [{"name": "run_command"'
+    )
+    act = _extract_fallback_plan(truncated)
+    assert act.action == "plan"
+    assert act.summary == "Running pytest on tests/unit/test_redact.py."
+    assert act.plan == ["Running pytest on tests/unit/test_redact.py."]
+    assert "{" not in act.plan[0]
+
+    wrong_action = '{"action": "tool_calls", "summary": "Inspect auth", "plan": ["Read auth.py"]}'
+    act2 = _extract_fallback_plan(wrong_action)
+    assert act2.summary == "Inspect auth"
+    assert act2.plan == ["Read auth.py"]
