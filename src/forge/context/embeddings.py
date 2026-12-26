@@ -31,6 +31,26 @@ _HASH_DIM = 192
 _DEFAULT_INDEX_SUFFIXES = frozenset(
     {".py", ".ts", ".tsx", ".js", ".jsx", ".md", ".yaml", ".yml", ".toml"}
 )
+_TERM_INDEX_LIMIT = 40
+_QUERY_TERM_LIMIT = 24
+
+
+def _extract_tokens(text: str) -> Counter[str]:
+    tokens: list[str] = []
+    for tok in _TOKEN_RE.findall(text):
+        low = tok.lower()
+        tokens.append(low)
+        for part in tok.split("_"):
+            for sub in _SUBTOKEN_RE.findall(part):
+                sub_low = sub.lower()
+                if len(sub_low) >= 2 and sub_low != low:
+                    tokens.append(sub_low)
+    return Counter(tokens)
+
+
+def _term_id(token: str) -> int:
+    digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest[:8], "little") & 0x7FFFFFFFFFFFFFFF
 
 
 def _pack_vector(vec: list[float]) -> bytes:
@@ -49,16 +69,7 @@ _SUBTOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[0-9]+")
 
 def _hash_embed(text: str, *, dim: int = _HASH_DIM) -> list[float]:
     """Deterministic pure-Python signed-hash TF embedding with snake/camel subtokenization."""
-    tokens: list[str] = []
-    for tok in _TOKEN_RE.findall(text):
-        low = tok.lower()
-        tokens.append(low)
-        for part in tok.split("_"):
-            for sub in _SUBTOKEN_RE.findall(part):
-                sub_low = sub.lower()
-                if len(sub_low) >= 2 and sub_low != low:
-                    tokens.append(sub_low)
-    counts = Counter(tokens)
+    counts = _extract_tokens(text)
     if not counts:
         return [0.0] * dim
     vec = [0.0] * dim
@@ -142,6 +153,18 @@ class LocalEmbeddingStore:
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS embedding_terms (
+                term_id INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY (term_id, path)
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_embedding_terms_path ON embedding_terms(path)"
+        )
         # Smooth migration for older DBs created before BLOB/mtime columns existed.
         existing_cols = {
             str(r["name"]) for r in self._conn.execute("PRAGMA table_info(embeddings)").fetchall()
@@ -211,10 +234,23 @@ class LocalEmbeddingStore:
         if _commit:
             with self._conn:
                 self._conn.execute(sql, params)
+                self._refresh_terms(rel_path, backend, text)
         else:
             self._conn.execute(sql, params)
+            self._refresh_terms(rel_path, backend, text)
         self._vec_cache[rel_path] = (chash, backend, unit_vec)
         return backend
+
+    def _refresh_terms(self, rel_path: str, backend: str, text: str) -> None:
+        self._conn.execute("DELETE FROM embedding_terms WHERE path = ?", (rel_path,))
+        if backend != "local-hash-tf":
+            return
+        top_tokens = [tok for tok, _ in _extract_tokens(text).most_common(_TERM_INDEX_LIMIT)]
+        if top_tokens:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO embedding_terms (term_id, path) VALUES (?, ?)",
+                [(_term_id(tok), rel_path) for tok in top_tokens],
+            )
 
     def index_repo_incremental(
         self,
@@ -265,17 +301,51 @@ class LocalEmbeddingStore:
                 self._conn.executemany(
                     "DELETE FROM embeddings WHERE path = ?", [(p,) for p in removed]
                 )
+                self._conn.executemany(
+                    "DELETE FROM embedding_terms WHERE path = ?", [(p,) for p in removed]
+                )
         for p in removed:
             self._vec_cache.pop(p, None)
         return {"indexed": indexed, "skipped": skipped, "removed": len(removed)}
 
     def search(self, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
-        """Return top-`limit` most similar indexed files using unit-vector dot product & top-K heap."""
+        """Return top-`limit` most similar indexed files using inverted pre-filter + unit dot product."""
         q_backend, q_raw = self._embed(query)
         q_vec = _normalize(q_raw)
-        rows = self._conn.execute(
-            "SELECT path, content_hash, backend, vector_blob, vector_json FROM embeddings"
-        ).fetchall()
+        rows: list[sqlite3.Row]
+        if q_backend == "local-hash-tf":
+            q_terms = [
+                _term_id(t) for t, _ in _extract_tokens(query).most_common(_QUERY_TERM_LIMIT)
+            ]
+            if q_terms:
+                placeholders = ",".join("?" for _ in q_terms)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT e.path, e.content_hash, e.backend, e.vector_blob, e.vector_json
+                    FROM embedding_terms t
+                    JOIN embeddings e ON e.path = t.path
+                    WHERE t.term_id IN ({placeholders}) AND e.backend = 'local-hash-tf'
+                    GROUP BY e.path
+                    ORDER BY COUNT(*) DESC
+                    LIMIT 400
+                    """,  # nosec B608
+                    q_terms,
+                ).fetchall()
+                if not rows:
+                    # Fallback to full scan for legacy DBs built before `embedding_terms`.
+                    has_terms = self._conn.execute(
+                        "SELECT 1 FROM embedding_terms LIMIT 1"
+                    ).fetchone()
+                    if has_terms is None:
+                        rows = self._conn.execute(
+                            "SELECT path, content_hash, backend, vector_blob, vector_json FROM embeddings"
+                        ).fetchall()
+            else:
+                return []
+        else:
+            rows = self._conn.execute(
+                "SELECT path, content_hash, backend, vector_blob, vector_json FROM embeddings"
+            ).fetchall()
         scored: list[tuple[float, str, str]] = []
         for row in rows:
             path = str(row["path"])

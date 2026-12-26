@@ -7,12 +7,11 @@ import hashlib
 import json
 import queue
 import threading
-from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from forge.agent.executor import ActionExecutor
+from forge.agent.loop_types import AgentCallbacks, _CancelledRun, format_diff_stat
 from forge.agent.planner import generate_plan
 from forge.agent.prompts import EDIT_INSTRUCTIONS, SYSTEM_PROMPT, parse_agent_action
 from forge.agent.repair import generate_repair
@@ -67,23 +66,7 @@ from forge.verify.runner import Verifier, looks_like_verification_command
 
 _EDIT_ALLOWED_ACTIONS = frozenset({"apply_patch", "write_file", "tool_calls", "verify", "fail"})
 
-
-class _CancelledRun(Exception):
-    """Internal signal raised when a cooperative `cancel_event` is set."""
-
-
-@dataclass
-class AgentCallbacks:
-    """Optional streaming callbacks for CLI/TUI progress output."""
-
-    on_state: Callable[[AgentState, str], None] = field(default=lambda s, r: None)
-    on_plan: Callable[[list[str], str], None] = field(default=lambda p, s: None)
-    on_tool: Callable[[str, bool, int, str], None] = field(default=lambda n, ok, ms, msg: None)
-    on_verify: Callable[[VerificationResult], None] = field(default=lambda v: None)
-    on_model: Callable[[ModelResponse], None] = field(default=lambda r: None)
-    on_token: Callable[[str], None] = field(default=lambda d: None)
-    on_info: Callable[[str], None] = field(default=lambda m: None)
-    on_approve_plan: Callable[[list[str], str], tuple[bool, list[str] | None]] | None = None
+__all__ = ["AgentCallbacks", "AgentRunner", "_CancelledRun", "format_diff_stat"]
 
 
 class AgentRunner:
@@ -1439,17 +1422,3 @@ class AgentRunner:
         if re_raise_exc is not None:
             raise re_raise_exc
         return verdict
-
-
-def format_diff_stat(diff_text: str) -> str:
-    """Return a concise +/- summary of a unified diff."""
-    if not diff_text.strip():
-        return "No changes."
-    added = sum(
-        1 for ln in diff_text.splitlines() if ln.startswith("+") and not ln.startswith("+++")
-    )
-    removed = sum(
-        1 for ln in diff_text.splitlines() if ln.startswith("-") and not ln.startswith("---")
-    )
-    files = sum(1 for ln in diff_text.splitlines() if ln.startswith("+++ "))
-    return f"{files} file(s) changed, +{added} / -{removed} lines"

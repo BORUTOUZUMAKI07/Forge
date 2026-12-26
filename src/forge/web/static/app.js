@@ -47,6 +47,8 @@
   let termHistory = [];
   let termHistIdx = -1;
   let parallelById = new Map();
+  let overlayTimer = null;
+  const MAX_HIGHLIGHT_LINES = 4000;
 
   const toast = (msg) => {
     const el = $("toast");
@@ -254,17 +256,39 @@
       .join("");
     $("sb-file-info").textContent = `${cached.lang} · ${lines.length} lines`;
     $("code-editor").value = cached.content;
-    syncEditOverlay();
+    syncEditOverlay(true);
     syncEditModeUI();
   }
 
-  function syncEditOverlay() {
+  function syncEditOverlay(immediate = false) {
     const rel = getActiveFilePath();
     const lang = rel ? Icons.langFromPath(rel) : "text";
     const val = $("code-editor").value;
     const lines = val.split("\n");
-    $("code-edit-hl").innerHTML = lines.map((ln) => Render.highlightLine(ln, lang)).join("\n") + "\n";
-    $("code-edit-gutter").textContent = lines.map((_, i) => String(i + 1)).join("\n");
+    const gutter = $("code-edit-gutter");
+    const hl = $("code-edit-hl");
+    const ed = $("code-editor");
+    // Always keep line-number gutter instant when newline count shifts.
+    if (gutter.dataset.n !== String(lines.length)) {
+      gutter.textContent = lines.map((_, i) => String(i + 1)).join("\n");
+      gutter.dataset.n = String(lines.length);
+    }
+    if (lines.length > MAX_HIGHLIGHT_LINES) {
+      // Plain high-speed mode for huge 4,000+ line files (zero keystroke lag).
+      hl.textContent = "";
+      ed.style.color = "var(--text)";
+      return;
+    }
+    ed.style.color = "transparent";
+    const render = () => {
+      hl.innerHTML = lines.map((ln) => Render.highlightLine(ln, lang)).join("\n") + "\n";
+    };
+    clearTimeout(overlayTimer);
+    if (immediate || lines.length <= 300) {
+      render();
+    } else {
+      overlayTimer = setTimeout(render, 90);
+    }
   }
 
   function syncEditModeUI() {
