@@ -43,13 +43,19 @@ def is_valid_origin(origin_header: str | None, port: int) -> bool:
 
 
 def extract_token(headers: Mapping[str, str], query_token: str | None = None) -> str:
-    """Extract session token from `X-Forge-Token`, `Authorization: Bearer`, cookie, or query."""
+    """Extract session token from `X-Forge-Token`, `Authorization: Bearer`, query, or cookie.
+
+    An explicit `?token=` query parameter takes precedence over cookies so opening a
+    fresh `forge web` launch URL cleanly replaces any stale loopback cookie from a prior run.
+    """
     direct = headers.get("X-Forge-Token") or headers.get("x-forge-token")
     if direct:
         return direct.strip()
     auth = headers.get("Authorization") or headers.get("authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
+    if query_token and query_token.strip():
+        return query_token.strip()
     raw_cookie = headers.get("Cookie") or headers.get("cookie") or ""
     if raw_cookie:
         cookie = SimpleCookie()
@@ -61,7 +67,7 @@ def extract_token(headers: Mapping[str, str], query_token: str | None = None) ->
             morsel = cookie.get(COOKIE_NAME)
             if morsel is not None and morsel.value:
                 return morsel.value.strip()
-    return (query_token or "").strip()
+    return ""
 
 
 def verify_token(provided: str, expected: str) -> bool:

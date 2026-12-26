@@ -269,8 +269,11 @@ def test_forge_web_server_auth_csrf_files_git_and_terminal(tmp_path: Path) -> No
             assert client.get(f"{srv.base_url}/").status_code == 401
             assert client.get(f"{srv.base_url}/api/status").status_code == 401
 
-            # Valid launch token sets HttpOnly SameSite=Strict cookie.
-            home = client.get(srv.launch_url)
+            # Valid launch token sets HttpOnly SameSite=Strict cookie even if a stale cookie is present.
+            home = client.get(
+                srv.launch_url,
+                headers={"Cookie": "forge_web_token=stale_token_from_prior_run"},
+            )
             assert home.status_code == 200
             sc = home.headers.get("set-cookie", "").lower()
             assert "httponly" in sc and "samesite=strict" in sc
