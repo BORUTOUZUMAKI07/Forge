@@ -144,6 +144,9 @@
           <div id="code-crumbs" class="crumbs"></div>
           <div class="row" style="gap:2px">
             <span id="code-lang" class="faint mono" style="font-size:10.5px;margin-right:4px">text</span>
+            <button id="btn-check-diags" class="btn sm ghost" title="Run LSP / AST diagnostics"><span data-icon="shield" data-size="11"></span>Checks</button>
+            <button id="btn-edit-mode" class="btn sm ghost" title="Toggle edit mode (Ctrl+E)"><span data-icon="code" data-size="11"></span>Edit</button>
+            <button id="btn-save-file" class="btn sm solid hidden" title="Save (Ctrl+S)">Save</button>
             <button id="btn-attach-active" class="btn sm ghost" title="Attach to Agent"><span data-icon="at" data-size="11"></span>Attach</button>
             <button id="btn-copy-file" class="icon-btn xs" title="Copy File"><span data-icon="copy" data-size="12"></span></button>
           </div>
@@ -151,6 +154,10 @@
         <div id="code-scroll" class="code-scroll">
           <table id="code-table" class="code-table"><tbody></tbody></table>
         </div>
+        <div id="code-edit-wrap" class="code-edit-wrap hidden">
+          <textarea id="code-editor" class="code-editor" spellcheck="false"></textarea>
+        </div>
+        <div id="diag-strip" class="diag-strip hidden"></div>
       </div>
 
       <!-- Diff View (grouped by file, collapsible) -->
@@ -217,8 +224,14 @@
     <!-- Right Agent Panel -->
     <aside id="agent-panel" class="agent-panel">
       <div class="agent-head">
-        <span>Agent</span>
-        <span id="run-status" class="status-dot-wrap"><span class="status-dot"></span><span id="run-status-txt">Idle</span></span>
+        <span class="row" style="gap:6px">
+          <span>Agent</span>
+          <span id="chat-turns-badge" class="faint mono" style="font-size:10px"></span>
+        </span>
+        <div class="row" style="gap:6px">
+          <button id="btn-new-chat" class="btn sm ghost" title="Start a fresh conversation"><span data-icon="plus" data-size="11"></span>New</button>
+          <span id="run-status" class="status-dot-wrap"><span class="status-dot"></span><span id="run-status-txt">Idle</span></span>
+        </div>
       </div>
 
       <!-- Plan Approval Inline Card -->
@@ -324,16 +337,16 @@
   <!-- Terminal Drawer -->
   <section id="terminal-drawer" class="drawer hidden">
     <div class="drawer-head">
-      <span class="row" style="gap:6px"><span data-icon="terminal" data-size="12"></span>Terminal</span>
+      <span class="row" style="gap:6px"><span data-icon="terminal" data-size="12"></span>Terminal <span id="term-cwd" class="faint mono" style="font-size:10.5px">.</span></span>
       <div class="row" style="gap:2px">
         <button id="btn-clear-terminal" class="btn sm ghost">Clear</button>
         <button id="btn-close-terminal" class="icon-btn xs"><span data-icon="x" data-size="12"></span></button>
       </div>
     </div>
-    <pre id="term-output" class="term-out">Ready. Enter a safe command (e.g. git status, pytest -q, ruff check .).</pre>
+    <pre id="term-output" class="term-out">Ready. Enter a safe command (e.g. git status, cd src, pytest -q, ruff check .).</pre>
     <div class="term-bar">
-      <span class="mono faint">❯</span>
-      <input id="term-input" class="term-input" placeholder="Command…" />
+      <span id="term-prompt" class="mono faint">❯</span>
+      <input id="term-input" class="term-input" placeholder="Command… (↑/↓ history)" />
       <button id="btn-term-run" class="btn sm">Run</button>
     </div>
   </section>
@@ -376,6 +389,7 @@
             <label class="label">OPENAI_API_KEY</label><input id="set-openai" class="input" type="password" placeholder="Leave blank to keep existing" />
             <label class="label">ANTHROPIC_API_KEY</label><input id="set-anthropic" class="input" type="password" placeholder="Leave blank to keep existing" />
             <label class="label">OLLAMA_MODEL (offline local)</label><input id="set-ollama" class="input" placeholder="e.g. qwen2.5-coder:7b" />
+            <label class="label">OLLAMA_EMBED_MODEL (semantic search)</label><input id="set-ollama-embed" class="input" placeholder="e.g. nomic-embed-text" />
             <div class="row" style="margin-top:14px">
               <button id="btn-save-settings" class="btn solid">Save to .env</button>
               <span id="settings-msg" class="muted" style="font-size:11.5px"></span>

@@ -1,17 +1,23 @@
 """Local-first semantic embeddings store backed by SQLite (zero cloud vector DB).
 
-Uses optional local Ollama `/api/embeddings` when `ollama_base_url` + `embed_model`
+Uses optional local Ollama `/api/embeddings` when `ollama_base_url` + `ollama_embed_model`
 are configured; otherwise falls back cleanly to a pure-Python hashed token TF vector
 index so semantic similarity ranking works offline with zero extra dependencies.
+
+Stores float32 BLOB vectors with `(mtime_ns, size)` incremental refresh and an in-memory
+decoded-vector cache so repeated searches do not re-read files or re-parse JSON.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
+import struct
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -20,11 +26,37 @@ import httpx
 
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{1,40}")
 _HASH_DIM = 192
+_DEFAULT_INDEX_SUFFIXES = frozenset(
+    {".py", ".ts", ".tsx", ".js", ".jsx", ".md", ".yaml", ".yml", ".toml"}
+)
+
+
+def _pack_vector(vec: list[float]) -> bytes:
+    return struct.pack(f"<{len(vec)}f", *vec)
+
+
+def _unpack_vector(blob: bytes) -> list[float]:
+    if not blob or len(blob) % 4 != 0:
+        return []
+    count = len(blob) // 4
+    return list(struct.unpack(f"<{count}f", blob))
+
+
+_SUBTOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[0-9]+")
 
 
 def _hash_embed(text: str, *, dim: int = _HASH_DIM) -> list[float]:
-    """Deterministic pure-Python signed-hash TF embedding normalized to unit L2 length."""
-    counts = Counter(tok.lower() for tok in _TOKEN_RE.findall(text))
+    """Deterministic pure-Python signed-hash TF embedding with snake/camel subtokenization."""
+    tokens: list[str] = []
+    for tok in _TOKEN_RE.findall(text):
+        low = tok.lower()
+        tokens.append(low)
+        for part in tok.split("_"):
+            for sub in _SUBTOKEN_RE.findall(part):
+                sub_low = sub.lower()
+                if len(sub_low) >= 2 and sub_low != low:
+                    tokens.append(sub_low)
+    counts = Counter(tokens)
     if not counts:
         return [0.0] * dim
     vec = [0.0] * dim
@@ -73,7 +105,7 @@ def _ollama_embed(
 
 
 class LocalEmbeddingStore:
-    """SQLite-backed local embedding index for code chunks."""
+    """SQLite-backed local embedding index with binary BLOB storage and incremental refresh."""
 
     def __init__(
         self,
@@ -86,6 +118,7 @@ class LocalEmbeddingStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.ollama_base_url = ollama_base_url.strip()
         self.ollama_embed_model = ollama_embed_model.strip()
+        self._vec_cache: dict[str, tuple[str, str, list[float]]] = {}
         self._conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(
@@ -94,13 +127,29 @@ class LocalEmbeddingStore:
                 path TEXT PRIMARY KEY,
                 content_hash TEXT NOT NULL,
                 backend TEXT NOT NULL,
-                vector_json TEXT NOT NULL
+                vector_json TEXT NOT NULL,
+                vector_blob BLOB,
+                mtime_ns INTEGER NOT NULL DEFAULT 0,
+                size INTEGER NOT NULL DEFAULT 0
             )
             """
         )
+        # Smooth migration for older DBs created before BLOB/mtime columns existed.
+        existing_cols = {
+            str(r["name"]) for r in self._conn.execute("PRAGMA table_info(embeddings)").fetchall()
+        }
+        if "vector_blob" not in existing_cols:
+            self._conn.execute("ALTER TABLE embeddings ADD COLUMN vector_blob BLOB")
+        if "mtime_ns" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE embeddings ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0"
+            )
+        if "size" not in existing_cols:
+            self._conn.execute("ALTER TABLE embeddings ADD COLUMN size INTEGER NOT NULL DEFAULT 0")
         self._conn.commit()
 
     def close(self) -> None:
+        self._vec_cache.clear()
         self._conn.close()
 
     def __enter__(self) -> LocalEmbeddingStore:
@@ -120,7 +169,14 @@ class LocalEmbeddingStore:
                 return f"ollama:{self.ollama_embed_model}", vec
         return "local-hash-tf", _hash_embed(text)
 
-    def index_text(self, rel_path: str, text: str) -> str:
+    def index_text(
+        self,
+        rel_path: str,
+        text: str,
+        *,
+        mtime_ns: int = 0,
+        size: int = 0,
+    ) -> str:
         """Index or refresh one repo-relative file's embedding vector."""
         chash = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
         row = self._conn.execute(
@@ -129,36 +185,105 @@ class LocalEmbeddingStore:
         if row is not None and str(row["content_hash"]) == chash:
             return str(row["backend"])
         backend, vec = self._embed(text)
+        blob = _pack_vector(vec)
         with self._conn:
             self._conn.execute(
                 """
-                INSERT INTO embeddings (path, content_hash, backend, vector_json)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO embeddings (path, content_hash, backend, vector_json, vector_blob, mtime_ns, size)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET
                     content_hash = excluded.content_hash,
                     backend = excluded.backend,
-                    vector_json = excluded.vector_json
+                    vector_json = excluded.vector_json,
+                    vector_blob = excluded.vector_blob,
+                    mtime_ns = excluded.mtime_ns,
+                    size = excluded.size
                 """,
-                (rel_path, chash, backend, json.dumps(vec)),
+                (rel_path, chash, backend, "", blob, mtime_ns, size),
             )
+        self._vec_cache[rel_path] = (chash, backend, vec)
         return backend
+
+    def index_repo_incremental(
+        self,
+        repo_root: Path,
+        *,
+        ignored_dirs: frozenset[str] | set[str],
+        max_files: int = 600,
+        max_bytes_per_file: int = 16_000,
+        suffixes: frozenset[str] = _DEFAULT_INDEX_SUFFIXES,
+    ) -> dict[str, int]:
+        """Incrementally index repo files using pruned `os.walk` and `(mtime_ns, size)` skip checks."""
+        known = {
+            str(r["path"]): (int(r["mtime_ns"]), int(r["size"]))
+            for r in self._conn.execute("SELECT path, mtime_ns, size FROM embeddings").fetchall()
+        }
+        seen: set[str] = set()
+        indexed = 0
+        skipped = 0
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in ignored_dirs)
+            for fname in sorted(filenames):
+                if len(seen) >= max_files:
+                    break
+                fp = Path(dirpath) / fname
+                if fp.suffix.lower() not in suffixes:
+                    continue
+                try:
+                    rel = fp.relative_to(repo_root).as_posix()
+                    st = fp.stat()
+                except OSError:
+                    continue
+                seen.add(rel)
+                prev = known.get(rel)
+                if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
+                    skipped += 1
+                    continue
+                with contextlib.suppress(OSError):
+                    text = fp.read_text(encoding="utf-8", errors="replace")[:max_bytes_per_file]
+                    self.index_text(rel, text, mtime_ns=st.st_mtime_ns, size=st.st_size)
+                    indexed += 1
+            if len(seen) >= max_files:
+                break
+        removed = [p for p in known if p not in seen]
+        if removed:
+            with self._conn:
+                self._conn.executemany(
+                    "DELETE FROM embeddings WHERE path = ?", [(p,) for p in removed]
+                )
+            for p in removed:
+                self._vec_cache.pop(p, None)
+        return {"indexed": indexed, "skipped": skipped, "removed": len(removed)}
 
     def search(self, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
         """Return top-`limit` most similar indexed files ordered by cosine score."""
         q_backend, q_vec = self._embed(query)
-        rows = self._conn.execute("SELECT path, backend, vector_json FROM embeddings").fetchall()
+        rows = self._conn.execute(
+            "SELECT path, content_hash, backend, vector_blob, vector_json FROM embeddings"
+        ).fetchall()
         scored: list[tuple[float, str, str]] = []
         for row in rows:
+            path = str(row["path"])
+            chash = str(row["content_hash"])
             backend = str(row["backend"])
             if backend != q_backend:
                 continue
-            try:
-                vec = [float(x) for x in json.loads(str(row["vector_json"]))]
-            except Exception:
-                continue
+            cached = self._vec_cache.get(path)
+            if cached is not None and cached[0] == chash and cached[1] == backend:
+                vec = cached[2]
+            else:
+                blob = row["vector_blob"]
+                if blob:
+                    vec = _unpack_vector(bytes(blob))
+                else:
+                    try:
+                        vec = [float(x) for x in json.loads(str(row["vector_json"]))]
+                    except Exception:
+                        continue
+                self._vec_cache[path] = (chash, backend, vec)
             score = _cosine(q_vec, vec)
             if score > 0.0:
-                scored.append((score, str(row["path"]), backend))
+                scored.append((score, path, backend))
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [
             {"path": p, "score": round(s, 4), "backend": b} for s, p, b in scored[: max(1, limit)]

@@ -48,6 +48,7 @@ class ForgeConfig(BaseModel):
     anthropic_api_key: SecretStr | None = None
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = ""
+    ollama_embed_model: str = ""
 
     # Optional tool keys
     tavily_api_key: SecretStr | None = None
@@ -230,6 +231,7 @@ _ENV_KEY_MAP: dict[str, str] = {
     "ANTHROPIC_API_KEY": "anthropic_api_key",
     "OLLAMA_BASE_URL": "ollama_base_url",
     "OLLAMA_MODEL": "ollama_model",
+    "OLLAMA_EMBED_MODEL": "ollama_embed_model",
     "TAVILY_API_KEY": "tavily_api_key",
     "FIRECRAWL_API_KEY": "firecrawl_api_key",
     "E2B_API_KEY": "e2b_api_key",
@@ -298,6 +300,7 @@ _PROJECT_CONFIG_DENY_FIELDS: frozenset[str] = frozenset(
         "web_fetch_enabled",
         "ollama_base_url",
         "ollama_model",
+        "ollama_embed_model",
         "provider_order",
         "max_cost_usd",
         "max_tokens_per_run",

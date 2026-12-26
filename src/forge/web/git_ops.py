@@ -8,9 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from forge.safety.path_policy import is_sensitive_read_path
+from forge.safety.path_policy import is_protected_write_path, is_sensitive_read_path
 from forge.safety.redact import redact_text
+from forge.safety.workspace import WorkspaceJail
 from forge.tools.shell import build_sanitized_env
+
+_MAX_UNTRACKED_DIFF_BYTES = 128_000
 
 
 def _run_git(repo_root: Path, *args: str, timeout: float = 20.0) -> tuple[int, str, str]:
@@ -131,21 +134,34 @@ def gh_create_pr(
 
 @dataclass(frozen=True)
 class DiffHunk:
+    """Server-side representation keeping raw `patch` separate from redacted UI lines."""
+
     id: str
     path: str
     header: str
-    patch: str
-    lines: list[str]
+    raw_patch: str
+    redacted_lines: list[str]
+    untracked: bool = False
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize safely for HTTP clients (never sends unredacted secrets over HTTP)."""
+        return {
+            "id": self.id,
+            "path": self.path,
+            "header": self.header,
+            "lines": self.redacted_lines,
+            "untracked": self.untracked,
+        }
 
 
-def parse_diff_hunks(diff_text: str) -> list[dict[str, Any]]:
-    """Parse a unified git diff into individually acceptable/rejectable hunk patches."""
-    hunks: list[dict[str, Any]] = []
+def split_diff_hunks(diff_text: str, *, start_index: int = 1) -> list[DiffHunk]:
+    """Parse a unified git diff into `DiffHunk` objects keeping unredacted patches server-side."""
+    hunks: list[DiffHunk] = []
     cur_header: list[str] = []
     cur_path = ""
     cur_hunk_lines: list[str] = []
     hunk_header = ""
-    counter = 0
+    counter = start_index - 1
 
     def _flush() -> None:
         nonlocal counter, cur_hunk_lines, hunk_header
@@ -160,13 +176,14 @@ def parse_diff_hunks(diff_text: str) -> list[dict[str, Any]]:
         counter += 1
         patch_text = "\n".join([*cur_header, hunk_header, *cur_hunk_lines]) + "\n"
         hunks.append(
-            {
-                "id": f"hunk_{counter}",
-                "path": cur_path,
-                "header": hunk_header,
-                "patch": redact_text(patch_text),
-                "lines": [redact_text(ln) for ln in cur_hunk_lines],
-            }
+            DiffHunk(
+                id=f"hunk_{counter}",
+                path=cur_path,
+                header=hunk_header,
+                raw_patch=patch_text,
+                redacted_lines=[redact_text(ln) for ln in cur_hunk_lines],
+                untracked=False,
+            )
         )
         cur_hunk_lines = []
         hunk_header = ""
@@ -192,16 +209,140 @@ def parse_diff_hunks(diff_text: str) -> list[dict[str, Any]]:
     return hunks
 
 
-def get_structured_diff(repo_root: Path, *, staged: bool = False) -> dict[str, Any]:
+def parse_diff_hunks(diff_text: str) -> list[dict[str, Any]]:
+    """Backward-compatible helper returning redacted hunk dictionaries with raw `patch`."""
+    parsed = split_diff_hunks(diff_text)
+    return [
+        {
+            "id": h.id,
+            "path": h.path,
+            "header": h.header,
+            "patch": h.raw_patch,
+            "lines": h.redacted_lines,
+            "untracked": h.untracked,
+        }
+        for h in parsed
+    ]
+
+
+def _build_untracked_hunks(repo_root: Path, *, start_index: int) -> list[DiffHunk]:
+    """Synthesize synthetic unified diff hunks for untracked text files."""
+    rc, status_out, _ = _run_git(repo_root, "status", "--porcelain=v1", "-uall")
+    if rc != 0:
+        return []
+    jail = WorkspaceJail(repo_root)
+    hunks: list[DiffHunk] = []
+    idx = start_index
+    for line in status_out.splitlines():
+        if not line.startswith("?? "):
+            continue
+        rel = line[3:].strip().strip('"').replace("\\", "/")
+        if not rel or rel.startswith(".forge/") or is_sensitive_read_path(rel):
+            continue
+        try:
+            full = jail.resolve(rel, must_exist=True)
+        except Exception:
+            continue
+        if not full.is_file():
+            continue
+        try:
+            raw_bytes = full.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw_bytes[:4096]:
+            continue
+        truncated = len(raw_bytes) > _MAX_UNTRACKED_DIFF_BYTES
+        text = raw_bytes[:_MAX_UNTRACKED_DIFF_BYTES].decode("utf-8", errors="replace")
+        content_lines = text.splitlines()
+        if not content_lines:
+            content_lines = [""]
+        header = (
+            f"@@ -0,0 +1,{len(content_lines)} @@ (new file{' · truncated' if truncated else ''})"
+        )
+        diff_lines = [f"+{ln}" for ln in content_lines]
+        raw_patch = (
+            "\n".join(
+                [
+                    f"diff --git a/{rel} b/{rel}",
+                    "new file mode 100644",
+                    "--- /dev/null",
+                    f"+++ b/{rel}",
+                    header,
+                    *diff_lines,
+                ]
+            )
+            + "\n"
+        )
+        hunks.append(
+            DiffHunk(
+                id=f"hunk_{idx}",
+                path=rel,
+                header=header,
+                raw_patch=raw_patch,
+                redacted_lines=[redact_text(ln) for ln in diff_lines],
+                untracked=True,
+            )
+        )
+        idx += 1
+        if len(hunks) >= 40:
+            break
+    return hunks
+
+
+def get_structured_diff_hunks(
+    repo_root: Path, *, staged: bool = False, include_untracked: bool = True
+) -> tuple[list[DiffHunk], str]:
+    """Return server-side `DiffHunk` objects (unredacted raw patch) and truncated redacted raw diff."""
     args = ["diff", "--staged"] if staged else ["diff"]
     rc, out, _ = _run_git(repo_root, *args)
     raw = out if rc == 0 else ""
-    hunks = parse_diff_hunks(raw)
-    return {"staged": staged, "hunks": hunks, "raw": redact_text(raw[:40000])}
+    hunks = split_diff_hunks(raw, start_index=1)
+    if not staged and include_untracked:
+        hunks.extend(_build_untracked_hunks(repo_root, start_index=len(hunks) + 1))
+    return hunks, redact_text(raw[:40000])
 
 
-def apply_single_hunk(repo_root: Path, patch_text: str, *, reverse: bool = False) -> dict[str, Any]:
-    """Accept (`reverse=False`, stage hunk) or Reject (`reverse=True`, revert hunk) via `git apply`."""
+def get_structured_diff(
+    repo_root: Path, *, staged: bool = False, include_untracked: bool = True
+) -> dict[str, Any]:
+    hunks, raw_redacted = get_structured_diff_hunks(
+        repo_root, staged=staged, include_untracked=include_untracked
+    )
+    return {
+        "staged": staged,
+        "hunks": [h.to_public_dict() for h in hunks],
+        "raw": raw_redacted,
+    }
+
+
+def apply_single_hunk(
+    repo_root: Path,
+    patch_text: str,
+    *,
+    reverse: bool = False,
+    untracked_path: str = "",
+) -> dict[str, Any]:
+    """Accept (`reverse=False`, stage) or Reject (`reverse=True`, revert) one hunk or untracked file."""
+    if untracked_path:
+        norm = untracked_path.replace("\\", "/").strip()
+        if not norm or norm.startswith("-") or ".." in norm.split("/"):
+            return {"ok": False, "error": f"Invalid path: {untracked_path!r}"}
+        if is_sensitive_read_path(norm):
+            return {"ok": False, "error": "Refusing to modify sensitive file."}
+        if not reverse:
+            return git_stage(repo_root, norm, unstage=False)
+        blocked, reason = is_protected_write_path(norm)
+        if blocked:
+            return {"ok": False, "error": reason}
+        try:
+            full = WorkspaceJail(repo_root).resolve(norm, must_exist=True)
+            if full.is_file() and not full.is_symlink():
+                full.unlink()
+                return {"ok": True, "output": f"Removed untracked file {norm}"}
+            return {"ok": False, "error": "Target is not a regular file."}
+        except Exception as exc:
+            return {"ok": False, "error": redact_text(str(exc))}
+
     if not patch_text.strip():
         return {"ok": False, "error": "Empty hunk patch."}
     cmd = ["apply", "--recount"]
@@ -214,16 +355,15 @@ def apply_single_hunk(repo_root: Path, patch_text: str, *, reverse: bool = False
     proc = subprocess.run(
         ["git", "-c", f"safe.directory={safe_dir}", *cmd],
         cwd=str(repo_root),
-        input=patch_text,
+        input=patch_text.replace("\r\n", "\n").encode("utf-8"),
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         env=build_sanitized_env(cwd=repo_root),
         timeout=15.0,
         check=False,
     )
+    out_text = proc.stdout.decode("utf-8", errors="replace")
+    err_text = proc.stderr.decode("utf-8", errors="replace")
     return {
         "ok": proc.returncode == 0,
-        "output": redact_text((proc.stdout + "\n" + proc.stderr).strip()),
+        "output": redact_text((out_text + "\n" + err_text).strip()),
     }

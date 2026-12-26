@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import json
 import mimetypes
+import os
 import queue
+import re
 import threading
 import time
 from http import HTTPStatus
@@ -16,11 +18,12 @@ from urllib.parse import parse_qs, urlparse
 
 from forge import __version__
 from forge.agent.loop import AgentCallbacks, AgentRunner
-from forge.agent.parallel import ParallelTaskSpec, run_parallel_tasks
+from forge.agent.parallel import ParallelTaskResult, ParallelTaskSpec, run_parallel_tasks
 from forge.agent.walkthrough import load_walkthrough
 from forge.config import load_config, resolve_forge_dir
 from forge.context.embeddings import LocalEmbeddingStore
 from forge.errors import ConfigError, ForgeError
+from forge.lsp.manager import LSPManager
 from forge.safety.approvals import ApprovalManager
 from forge.safety.path_policy import (
     is_protected_write_path,
@@ -37,8 +40,9 @@ from forge.tools.search import _search_python, _search_with_rg
 from forge.tools.shell import run_subprocess_command
 from forge.types import FinalVerdict, RunMode
 from forge.web.git_ops import (
+    DiffHunk,
     apply_single_hunk,
-    get_structured_diff,
+    get_structured_diff_hunks,
     gh_create_pr,
     git_checkout_branch,
     git_commit,
@@ -73,6 +77,34 @@ _IGNORED_TREE_DIRS = frozenset(
     }
 )
 _MAX_BODY_BYTES = 2 * 1024 * 1024
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_MAX_CHAT_TURNS = 8
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _write_preserving_eol_and_bom(target: Path, content: str) -> None:
+    """Atomically write `content` preserving any existing UTF-8 BOM and CRLF/LF convention."""
+    has_bom = False
+    use_crlf = False
+    if target.is_file():
+        with contextlib.suppress(OSError):
+            existing = target.read_bytes()
+            has_bom = existing.startswith(b"\xef\xbb\xbf")
+            sample = existing[3:] if has_bom else existing
+            use_crlf = b"\r\n" in sample
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    if use_crlf:
+        normalized = normalized.replace("\n", "\r\n")
+    raw = normalized.encode("utf-8")
+    if has_bom:
+        raw = b"\xef\xbb\xbf" + raw
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.forge_tmp")
+    tmp.write_bytes(raw)
+    os.replace(tmp, target)
 
 
 class _EventHub:
@@ -156,6 +188,13 @@ class _InteractiveApprovalBridge(ApprovalManager):
             self._event.set()
             return True
 
+    def cancel_pending(self) -> None:
+        """Immediately unblock any waiting approval request with deny."""
+        with self._lock:
+            if self._pending is not None:
+                self._decision = "deny"
+                self._event.set()
+
     def current(self) -> dict[str, Any] | None:
         with self._lock:
             return dict(self._pending) if self._pending is not None else None
@@ -177,11 +216,198 @@ class _WorkbenchState:
         self._pending_plan: dict[str, Any] | None = None
         self._plan_decision: tuple[bool, list[str] | None] = (False, None)
         self._last_verdict: dict[str, Any] | None = None
+
+        # Multi-turn conversation continuity
+        self._chat_turns: list[dict[str, Any]] = []
+        self._last_session_id = ""
+
+        # Async parallel worktree state
+        self._parallel_lock = threading.Lock()
+        self._parallel_running = False
+        self._parallel_cancel = threading.Event()
         self._parallel_results: list[dict[str, Any]] = []
+
+        # Server-side unredacted diff hunk cache (avoids [REDACTED] corrupting `git apply`)
+        self._hunk_lock = threading.Lock()
+        self._hunk_cache: dict[str, DiffHunk] = {}
+
+        # Persistent terminal working directory (jailed inside repo_root)
+        self._term_lock = threading.Lock()
+        self._term_cwd = self.repo_root
+
+        # Lazy reusable services (closed cleanly on shutdown)
+        self._lsp_lock = threading.Lock()
+        self._lsp: LSPManager | None = None
+        self._emb_lock = threading.Lock()
+        self._emb_store: LocalEmbeddingStore | None = None
+
+    def close(self) -> None:
+        self.cancel()
+        with self._lsp_lock:
+            if self._lsp is not None:
+                with contextlib.suppress(Exception):
+                    self._lsp.close()
+                self._lsp = None
+        with self._emb_lock:
+            if self._emb_store is not None:
+                with contextlib.suppress(Exception):
+                    self._emb_store.close()
+                self._emb_store = None
 
     def is_running(self) -> bool:
         with self._run_lock:
             return self._running
+
+    def is_parallel_running(self) -> bool:
+        with self._parallel_lock:
+            return self._parallel_running
+
+    def reset_chat(self) -> None:
+        with self._run_lock:
+            self._chat_turns.clear()
+            self._last_session_id = ""
+        self.hub.publish("chat_reset", {})
+
+    def _build_prompt_with_history(self, task: str, *, continue_chat: bool) -> str:
+        if not continue_chat:
+            return task.strip()
+        with self._run_lock:
+            turns = list(self._chat_turns[-_MAX_CHAT_TURNS:])
+        if not turns:
+            return task.strip()
+        lines = ["Prior conversation context in this workspace:"]
+        for i, t in enumerate(turns, 1):
+            changed = ", ".join(t.get("changed_files") or [])[:200]
+            line = f"{i}. User: {t['task']} -> {t['status']}: {t['reason']}"
+            if changed:
+                line += f" (changed: {changed})"
+            lines.append(line)
+        lines.append("")
+        lines.append(f"Follow-up request:\n{task.strip()}")
+        return "\n".join(lines)
+
+    def refresh_hunks(self, *, staged: bool = False) -> tuple[list[dict[str, Any]], str]:
+        hunks, raw_redacted = get_structured_diff_hunks(
+            self.repo_root, staged=staged, include_untracked=not staged
+        )
+        with self._hunk_lock:
+            self._hunk_cache = {h.id: h for h in hunks}
+        return [h.to_public_dict() for h in hunks], raw_redacted
+
+    def apply_hunk(
+        self, *, hunk_id: str = "", patch: str = "", reverse: bool = False
+    ) -> dict[str, Any]:
+        if hunk_id:
+            with self._hunk_lock:
+                cached = self._hunk_cache.get(hunk_id)
+            if cached is not None:
+                return apply_single_hunk(
+                    self.repo_root,
+                    cached.raw_patch,
+                    reverse=reverse,
+                    untracked_path=cached.path if cached.untracked else "",
+                )
+        return apply_single_hunk(self.repo_root, patch, reverse=reverse)
+
+    def get_diagnostics(self, rel_path: str) -> dict[str, Any]:
+        with self._lsp_lock:
+            if self._lsp is None:
+                self._lsp = LSPManager(self.repo_root)
+            mgr = self._lsp
+        report = mgr.get_diagnostics(rel_path, wait_seconds=4.0)
+        return report.model_dump()
+
+    def semantic_search(self, query: str) -> list[dict[str, Any]]:
+        cfg = load_config(repo_root=self.repo_root)
+        fdir = resolve_forge_dir(self.repo_root, cfg)
+        with self._emb_lock:
+            if (
+                self._emb_store is None
+                or self._emb_store.ollama_embed_model != cfg.ollama_embed_model.strip()
+            ):
+                if self._emb_store is not None:
+                    with contextlib.suppress(Exception):
+                        self._emb_store.close()
+                self._emb_store = LocalEmbeddingStore(
+                    fdir / "embeddings.db",
+                    ollama_base_url=cfg.ollama_base_url,
+                    ollama_embed_model=cfg.ollama_embed_model,
+                )
+            store = self._emb_store
+            store.index_repo_incremental(self.repo_root, ignored_dirs=_IGNORED_TREE_DIRS)
+            return store.search(query, limit=12)
+
+    def run_terminal_command(
+        self, cmd: str, *, approved: bool = False
+    ) -> tuple[int, dict[str, Any]]:
+        cfg = load_config(repo_root=self.repo_root)
+        # Persistent jailed `cd` handling
+        if cmd == "cd" or cmd.startswith("cd "):
+            target_raw = cmd[2:].strip().strip('"').strip("'")
+            with self._term_lock:
+                cur_cwd = self._term_cwd
+            target = (self.repo_root if not target_raw else (cur_cwd / target_raw)).resolve()
+            try:
+                target.relative_to(self.repo_root)
+            except ValueError:
+                return HTTPStatus.FORBIDDEN, {
+                    "ok": False,
+                    "error": "Blocked: cannot cd outside repository root.",
+                }
+            if not target.is_dir():
+                return HTTPStatus.BAD_REQUEST, {
+                    "ok": False,
+                    "error": f"Directory not found: {target_raw}",
+                }
+            with self._term_lock:
+                self._term_cwd = target
+            rel_cwd = target.relative_to(self.repo_root).as_posix() or "."
+            return HTTPStatus.OK, {
+                "ok": True,
+                "cwd": rel_cwd,
+                "execution": {
+                    "command": cmd,
+                    "cwd": str(target),
+                    "exit_code": 0,
+                    "stdout_tail": rel_cwd,
+                    "stderr_tail": "",
+                    "combined_tail": rel_cwd,
+                    "duration_ms": 1,
+                },
+            }
+
+        pol_decision = evaluate_command_policy(
+            cmd,
+            mode=RunMode.AUTO,
+            allow_network_commands=cfg.allow_network_commands,
+            auto_approve_safe_commands=True,
+            explicit_approve_ask=approved,
+        )
+        if not pol_decision.allowed:
+            return HTTPStatus.FORBIDDEN, {
+                "ok": False,
+                "blocked": True,
+                "requires_approval": pol_decision.requires_approval,
+                "error": f"{pol_decision.command_class.value}: {pol_decision.reason}",
+            }
+        with self._term_lock:
+            cwd = self._term_cwd
+        exec_res = run_subprocess_command(
+            cmd,
+            cwd=str(cwd),
+            timeout_seconds=30.0,
+            max_output_chars=16_000,
+        )
+        dumped = exec_res.model_dump()
+        dumped["stdout_tail"] = _strip_ansi(dumped.get("stdout_tail", ""))
+        dumped["stderr_tail"] = _strip_ansi(dumped.get("stderr_tail", ""))
+        dumped["combined_tail"] = _strip_ansi(dumped.get("combined_tail", ""))
+        rel_cwd = cwd.relative_to(self.repo_root).as_posix() or "."
+        return HTTPStatus.OK, {
+            "ok": exec_res.exit_code == 0,
+            "cwd": rel_cwd,
+            "execution": dumped,
+        }
 
     def start_run(
         self,
@@ -193,6 +419,7 @@ class _WorkbenchState:
         approve_plan: bool = True,
         plan_only: bool = False,
         context_refs: list[str] | None = None,
+        continue_chat: bool = True,
     ) -> tuple[bool, str]:
         with self._run_lock:
             if self._running:
@@ -200,7 +427,7 @@ class _WorkbenchState:
             self._running = True
             self._cancel_event.clear()
 
-        full_task = task.strip()
+        full_task = self._build_prompt_with_history(task, continue_chat=continue_chat)
         if context_refs:
             refs_line = "Context references: " + ", ".join(
                 redact_text(r) for r in context_refs[:12]
@@ -303,6 +530,19 @@ class _WorkbenchState:
                     verify_command=verify_command.strip() or None,
                 )
                 self._last_verdict = verdict.model_dump()
+                with self._run_lock:
+                    self._last_session_id = verdict.session_id
+                    self._chat_turns.append(
+                        {
+                            "task": redact_text(task[:300]),
+                            "status": verdict.status.value,
+                            "reason": redact_text(verdict.reason[:240]),
+                            "changed_files": list(verdict.changed_files[:12]),
+                            "session_id": verdict.session_id,
+                        }
+                    )
+                    if len(self._chat_turns) > _MAX_CHAT_TURNS:
+                        self._chat_turns = self._chat_turns[-_MAX_CHAT_TURNS:]
                 self.hub.publish("verdict", self._last_verdict)
             except Exception as exc:
                 self.hub.publish("error", {"message": redact_text(f"{type(exc).__name__}: {exc}")})
@@ -329,8 +569,10 @@ class _WorkbenchState:
 
     def cancel(self) -> bool:
         self._cancel_event.set()
+        self._parallel_cancel.set()
         self._plan_decision = (False, None)
         self._plan_event.set()
+        self.approvals.cancel_pending()
         self.hub.publish("info", {"message": "Cancellation requested."})
         return True
 
@@ -341,10 +583,10 @@ class _WorkbenchState:
         self._plan_event.set()
         return True
 
-    def run_parallel(self, specs_raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def start_parallel(self, specs_raw: list[dict[str, Any]]) -> tuple[bool, str]:
         specs = [
             ParallelTaskSpec(
-                id=str(item.get("id") or f"task_{i + 1}"),
+                id=str(item.get("id") or f"wt_{i + 1}"),
                 task=str(item.get("task") or "").strip(),
                 verify_command=str(item.get("verify_command") or "").strip(),
                 mode=str(item.get("mode") or "edit"),
@@ -353,32 +595,65 @@ class _WorkbenchState:
             for i, item in enumerate(specs_raw[:5])
             if str(item.get("task") or "").strip()
         ]
-        cfg = load_config(repo_root=self.repo_root)
-        results = run_parallel_tasks(
-            self.repo_root, specs, config=cfg, max_workers=min(3, len(specs))
-        )
-        dumped = [r.model_dump() for r in results]
-        self._parallel_results = dumped
-        self.hub.publish("parallel_finished", {"results": dumped})
-        return dumped
+        if not specs:
+            return False, "At least one non-empty task is required."
+        with self._parallel_lock:
+            if self._parallel_running:
+                return False, "Parallel worktree batch already running."
+            self._parallel_running = True
+            self._parallel_cancel.clear()
+            self._parallel_results = []
+
+        def _on_progress(res: ParallelTaskResult) -> None:
+            dumped = res.model_dump()
+            with self._parallel_lock:
+                self._parallel_results.append(dumped)
+            self.hub.publish("parallel_progress", dumped)
+
+        def _worker() -> None:
+            try:
+                cfg = load_config(repo_root=self.repo_root)
+                self.hub.publish("parallel_started", {"count": len(specs)})
+                results = run_parallel_tasks(
+                    self.repo_root,
+                    specs,
+                    config=cfg,
+                    max_workers=min(3, len(specs)),
+                    cancel_event=self._parallel_cancel,
+                    on_progress=_on_progress,
+                )
+                dumped = [r.model_dump() for r in results]
+                with self._parallel_lock:
+                    self._parallel_results = dumped
+                self.hub.publish("parallel_finished", {"results": dumped})
+            except Exception as exc:
+                self.hub.publish("error", {"message": redact_text(f"{type(exc).__name__}: {exc}")})
+                self.hub.publish("parallel_finished", {"results": list(self._parallel_results)})
+            finally:
+                with self._parallel_lock:
+                    self._parallel_running = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True, f"Started {len(specs)} parallel worktree task(s)."
 
 
 def _list_repo_tree(repo_root: Path, max_files: int = 800) -> list[str]:
+    """List repo files using pruned `os.walk` so huge ignored dirs are never descended into."""
     files: list[str] = []
-    for path in sorted(repo_root.rglob("*")):
-        if len(files) >= max_files:
-            break
-        if any(part in _IGNORED_TREE_DIRS for part in path.parts):
-            continue
-        if not path.is_file():
-            continue
-        try:
-            rel = path.relative_to(repo_root).as_posix()
-        except ValueError:
-            continue
-        if is_sensitive_read_path(rel):
-            continue
-        files.append(rel)
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_TREE_DIRS)
+        base = Path(dirpath)
+        for fname in sorted(filenames):
+            if len(files) >= max_files:
+                return files
+            fp = base / fname
+            try:
+                rel = fp.relative_to(repo_root).as_posix()
+            except ValueError:
+                continue
+            if is_sensitive_read_path(rel):
+                continue
+            files.append(rel)
     return files
 
 
@@ -396,6 +671,7 @@ def _read_safe_env_status(repo_root: Path) -> dict[str, Any]:
         "max_repairs": cfg.max_repairs,
         "ollama_base_url": cfg.ollama_base_url,
         "ollama_model": cfg.ollama_model,
+        "ollama_embed_model": cfg.ollama_embed_model,
         "providers": {
             "groq": bool(cfg.groq_api_key and cfg.groq_api_key.get_secret_value().strip()),
             "gemini": bool(cfg.gemini_api_key and cfg.gemini_api_key.get_secret_value().strip()),
@@ -440,6 +716,7 @@ def _update_local_env(repo_root: Path, updates: dict[str, str]) -> dict[str, Any
         "ANTHROPIC_API_KEY",
         "OLLAMA_BASE_URL",
         "OLLAMA_MODEL",
+        "OLLAMA_EMBED_MODEL",
         "DEFAULT_MODEL",
         "FAST_MODEL",
         "FORGE_MODE",
@@ -483,7 +760,6 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:
-            # Suppress noisy raw HTTP access logs (also avoids leaking ?token= in logs).
             return
 
         def _send_json(self, payload: Any, *, status: int = HTTPStatus.OK) -> None:
@@ -566,8 +842,8 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 provided = extract_token(dict(self.headers.items()), query_token=q_tok)
                 if not verify_token(provided, server_ref.token):
                     html = (
-                        b"<!doctype html><html><body style='font-family:sans-serif;background:#0e1116;"
-                        b"color:#e6edf3;padding:48px'><h2>Forge Local Web IDE</h2>"
+                        b"<!doctype html><html><body style='font-family:sans-serif;background:#0c0c0e;"
+                        b"color:#ececef;padding:48px'><h2>Forge Local Web IDE</h2>"
                         b"<p>Unauthorized. Open the exact authenticated launch URL printed by "
                         b"<code>forge web</code>.</p></body></html>"
                     )
@@ -587,16 +863,14 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
             if path.startswith("/static/"):
                 rel = path[len("/static/") :]
                 if ".." in rel or "/" in rel or "\\" in rel:
-                    self._send_json(
-                        {"error": "Invalid static asset."}, status=HTTPStatus.BAD_REQUEST
-                    )
+                    self._send_json({"error": "Invalid static path."}, status=HTTPStatus.FORBIDDEN)
                     return
-                asset = _STATIC_DIR / rel
-                if not asset.is_file():
-                    self._send_json({"error": "Asset not found."}, status=HTTPStatus.NOT_FOUND)
+                target = (_STATIC_DIR / rel).resolve()
+                if not target.is_file() or target.parent != _STATIC_DIR.resolve():
+                    self._send_json({"error": "Not found."}, status=HTTPStatus.NOT_FOUND)
                     return
-                mime = mimetypes.guess_type(asset.name)[0] or "application/octet-stream"
-                self._send_bytes(asset.read_bytes(), mime)
+                ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+                self._send_bytes(target.read_bytes(), ctype)
                 return
 
             if not path.startswith("/api/"):
@@ -637,6 +911,10 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 self._send_json(
                     {
                         "running": ws.is_running(),
+                        "parallel_running": ws.is_parallel_running(),
+                        "parallel_results": list(ws._parallel_results),
+                        "chat_turns": len(ws._chat_turns),
+                        "last_session_id": ws._last_session_id,
                         "settings": _read_safe_env_status(repo),
                         "pending_plan": ws._pending_plan,
                         "pending_approval": ws.approvals.current(),
@@ -673,6 +951,25 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 self._send_json(
                     {"path": norm_rel, "content": text[:200_000], "truncated": len(text) > 200_000}
                 )
+                return
+
+            if path == "/api/diagnostics":
+                rel = (query.get("path", [""])[0] or "").strip()
+                if not rel:
+                    self._send_json({"error": "path is required"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    resolved = ws.jail.resolve(rel, must_exist=True)
+                    norm_rel = ws.jail.relative(resolved)
+                except ForgeError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+                    return
+                if is_sensitive_read_path(norm_rel):
+                    self._send_json(
+                        {"error": "Sensitive file access blocked."}, status=HTTPStatus.FORBIDDEN
+                    )
+                    return
+                self._send_json(ws.get_diagnostics(norm_rel))
                 return
 
             if path == "/api/search":
@@ -714,29 +1011,16 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 if not q_text:
                     self._send_json({"results": []})
                     return
-                cfg = load_config(repo_root=repo)
-                fdir = resolve_forge_dir(repo, cfg)
-                with LocalEmbeddingStore(
-                    fdir / "embeddings.db",
-                    ollama_base_url=cfg.ollama_base_url,
-                    ollama_embed_model="",
-                ) as store:
-                    for rel in _list_repo_tree(repo, max_files=200):
-                        fp = repo / rel
-                        if fp.suffix.lower() in {
-                            ".py",
-                            ".ts",
-                            ".js",
-                            ".md",
-                            ".yaml",
-                            ".yml",
-                            ".toml",
-                        }:
-                            with contextlib.suppress(OSError):
-                                store.index_text(
-                                    rel, fp.read_text(encoding="utf-8", errors="replace")[:12000]
-                                )
-                    self._send_json({"results": store.search(q_text, limit=10)})
+                self._send_json({"results": ws.semantic_search(q_text)})
+                return
+
+            if path == "/api/parallel/status":
+                self._send_json(
+                    {
+                        "running": ws.is_parallel_running(),
+                        "results": list(ws._parallel_results),
+                    }
+                )
                 return
 
             if path == "/api/sessions":
@@ -785,7 +1069,8 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/git/diff":
                 staged = query.get("staged", ["0"])[0] in {"1", "true", "yes"}
-                self._send_json(get_structured_diff(repo, staged=staged))
+                hunks, raw = ws.refresh_hunks(staged=staged)
+                self._send_json({"staged": staged, "hunks": hunks, "raw": raw})
                 return
 
             if path == "/api/rules":
@@ -828,6 +1113,37 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
             ws = server_ref.state
             repo = ws.repo_root
 
+            if path == "/api/file/save":
+                rel = str(body.get("path") or "").strip()
+                content = body.get("content")
+                if not rel or not isinstance(content, str):
+                    self._send_json(
+                        {"ok": False, "error": "path and string content are required."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                try:
+                    resolved = ws.jail.resolve(rel, must_exist=False)
+                    norm_rel = ws.jail.relative(resolved)
+                except ForgeError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+                    return
+                if is_sensitive_read_path(norm_rel):
+                    self._send_json(
+                        {"ok": False, "error": "Sensitive file write blocked."},
+                        status=HTTPStatus.FORBIDDEN,
+                    )
+                    return
+                blocked, reason = is_protected_write_path(norm_rel)
+                if blocked:
+                    self._send_json({"ok": False, "error": reason}, status=HTTPStatus.FORBIDDEN)
+                    return
+                _write_preserving_eol_and_bom(resolved, content)
+                self._send_json(
+                    {"ok": True, "path": norm_rel, "bytes": len(content.encode("utf-8"))}
+                )
+                return
+
             if path == "/api/run":
                 task = str(body.get("task") or "").strip()
                 if not task:
@@ -843,10 +1159,16 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                     approve_plan=bool(body.get("approve_plan", True)),
                     plan_only=bool(body.get("plan_only", False)),
                     context_refs=list(body.get("context_refs") or []),
+                    continue_chat=bool(body.get("continue_chat", True)),
                 )
                 self._send_json(
                     {"ok": ok, "message": msg}, status=HTTPStatus.OK if ok else HTTPStatus.CONFLICT
                 )
+                return
+
+            if path == "/api/chat/new":
+                ws.reset_chat()
+                self._send_json({"ok": True})
                 return
 
             if path == "/api/steer":
@@ -879,8 +1201,11 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                         {"ok": False, "error": "tasks list required"}, status=HTTPStatus.BAD_REQUEST
                     )
                     return
-                results = ws.run_parallel(raw_tasks)
-                self._send_json({"ok": True, "results": results})
+                ok, msg = ws.start_parallel(raw_tasks)
+                self._send_json(
+                    {"ok": ok, "message": msg},
+                    status=HTTPStatus.ACCEPTED if ok else HTTPStatus.CONFLICT,
+                )
                 return
 
             if path == "/api/git/checkout":
@@ -901,9 +1226,9 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/git/hunk":
                 self._send_json(
-                    apply_single_hunk(
-                        repo,
-                        str(body.get("patch") or ""),
+                    ws.apply_hunk(
+                        hunk_id=str(body.get("id") or ""),
+                        patch=str(body.get("patch") or ""),
                         reverse=bool(body.get("reverse", False)),
                     )
                 )
@@ -957,32 +1282,10 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                         {"ok": False, "error": "command is required"}, status=HTTPStatus.BAD_REQUEST
                     )
                     return
-                cfg = load_config(repo_root=repo)
-                pol_decision = evaluate_command_policy(
-                    cmd,
-                    mode=RunMode.AUTO,
-                    allow_network_commands=cfg.allow_network_commands,
-                    auto_approve_safe_commands=True,
-                    explicit_approve_ask=bool(body.get("approved", False)),
+                status_code, payload = ws.run_terminal_command(
+                    cmd, approved=bool(body.get("approved", False))
                 )
-                if not pol_decision.allowed:
-                    self._send_json(
-                        {
-                            "ok": False,
-                            "blocked": True,
-                            "requires_approval": pol_decision.requires_approval,
-                            "error": f"{pol_decision.command_class.value}: {pol_decision.reason}",
-                        },
-                        status=HTTPStatus.FORBIDDEN,
-                    )
-                    return
-                exec_res = run_subprocess_command(
-                    cmd,
-                    cwd=str(repo),
-                    timeout_seconds=30.0,
-                    max_output_chars=16_000,
-                )
-                self._send_json({"ok": exec_res.exit_code == 0, "execution": exec_res.model_dump()})
+                self._send_json(payload, status=status_code)
                 return
 
             self._send_json({"error": "Unknown API endpoint."}, status=HTTPStatus.NOT_FOUND)
@@ -998,6 +1301,7 @@ class ForgeWebServer:
         self.token = token or generate_session_token()
         self.state = _WorkbenchState(self.repo_root)
         self._stop_event = threading.Event()
+        self._serving = False
         handler_cls = _make_handler(self)
         self._httpd = ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
         self.port = int(self._httpd.server_address[1])
@@ -1011,13 +1315,18 @@ class ForgeWebServer:
         return f"{self.base_url}/?token={self.token}"
 
     def serve_forever(self) -> None:
-        self._httpd.serve_forever()
+        self._serving = True
+        try:
+            self._httpd.serve_forever()
+        finally:
+            self._serving = False
 
     def shutdown(self) -> None:
         self._stop_event.set()
-        self.state.cancel()
-        with contextlib.suppress(Exception):
-            self._httpd.shutdown()
+        self.state.close()
+        if self._serving:
+            with contextlib.suppress(Exception):
+                self._httpd.shutdown()
         with contextlib.suppress(Exception):
             self._httpd.server_close()
 

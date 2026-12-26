@@ -42,6 +42,11 @@
   let currentSandbox = "host";
   let sandboxes = ["host"];
   let planGate = true;
+  let editMode = false;
+  let dirtyFiles = new Set();
+  let termHistory = [];
+  let termHistIdx = -1;
+  let parallelById = new Map();
 
   const toast = (msg) => {
     const el = $("toast");
@@ -172,7 +177,8 @@
       el.className = `open-tab ${t.id === activeTabId ? "active" : ""}`;
       const ico = t.kind === "file" ? Icons.fileIcon(t.title, 13) : Icons.svg(specialMeta[t.kind].icon, 13);
       const count = t.kind === "diff" && lastDiffHunks.length ? ` <span class="faint mono" style="font-size:10px">${lastDiffHunks.length}</span>` : "";
-      el.innerHTML = `${ico}<span class="tab-lbl" title="${Render.esc(t.path || t.title)}">${Render.esc(t.title)}${count}</span><span class="tab-x" data-close="${Render.esc(t.id)}">${Icons.svg("x", 11)}</span>`;
+      const dirty = t.kind === "file" && dirtyFiles.has(t.path) ? `<span class="dirty-dot" title="Unsaved changes"></span>` : "";
+      el.innerHTML = `${ico}<span class="tab-lbl" title="${Render.esc(t.path || t.title)}">${Render.esc(t.title)}${count}</span>${dirty}<span class="tab-x" data-close="${Render.esc(t.id)}">${Icons.svg("x", 11)}</span>`;
       el.onclick = (e) => {
         const closeBtn = e.target.closest(".tab-x");
         if (closeBtn) { e.stopPropagation(); closeTab(t.id); return; }
@@ -242,6 +248,62 @@
       .map((ln, idx) => `<tr><td class="ln">${idx + 1}</td><td class="src">${Render.highlightLine(ln, cached.lang)}</td></tr>`)
       .join("");
     $("sb-file-info").textContent = `${cached.lang} · ${lines.length} lines`;
+    $("code-editor").value = cached.content;
+    syncEditModeUI();
+  }
+
+  function syncEditModeUI() {
+    const activePath = getActiveFilePath();
+    const isDirty = Boolean(activePath && dirtyFiles.has(activePath));
+    $("code-scroll").classList.toggle("hidden", editMode);
+    $("code-edit-wrap").classList.toggle("hidden", !editMode);
+    $("btn-edit-mode").classList.toggle("on", editMode);
+    $("btn-save-file").classList.toggle("hidden", !editMode && !isDirty);
+  }
+
+  async function saveActiveFile() {
+    const rel = getActiveFilePath();
+    if (!rel) return;
+    const content = $("code-editor").value;
+    const r = await api("/api/file/save", {
+      method: "POST",
+      body: JSON.stringify({ path: rel, content }),
+    });
+    if (!r.ok) return toast(r.data.error || "Save failed");
+    fileCache.set(rel, {
+      content,
+      lang: Icons.langFromPath(rel),
+      truncated: false,
+    });
+    dirtyFiles.delete(rel);
+    renderFileContent(rel);
+    renderTabs();
+    refreshGit();
+    refreshDiff();
+    toast(`Saved ${rel}`);
+    runDiagnostics(rel, true);
+  }
+
+  async function runDiagnostics(rel, quietOk = false) {
+    const strip = $("diag-strip");
+    if (!rel) return;
+    const { ok, data } = await api(`/api/diagnostics?path=${encodeURIComponent(rel)}`);
+    if (!ok) {
+      strip.classList.remove("hidden");
+      strip.innerHTML = `<div class="diag-row sev-1"><span class="diag-tag">ERR</span><span>${Render.esc(data.error || "Diagnostics failed")}</span></div>`;
+      return;
+    }
+    const items = data.diagnostics || [];
+    if (!items.length) {
+      if (quietOk) { strip.classList.add("hidden"); return; }
+      strip.classList.remove("hidden");
+      strip.innerHTML = `<div class="diag-row"><span class="diag-tag" style="color:var(--ok)">OK</span><span>0 issues (${Render.esc(data.engine || "lsp")}${data.server ? " · " + Render.esc(data.server) : ""})</span></div>`;
+      return;
+    }
+    strip.classList.remove("hidden");
+    strip.innerHTML = items.slice(0, 20).map((d) =>
+      `<div class="diag-row sev-${Number(d.severity || 1)}"><span class="diag-tag">L${Number(d.line || 1)}</span><span>${Render.esc(d.message)}</span><span class="faint">${Render.esc(d.source || "")}</span></div>`
+    ).join("");
   }
 
   async function openFile(rel) {
@@ -398,15 +460,15 @@
         hb.className = "hunk-block";
         const hbar = document.createElement("div");
         hbar.className = "hunk-bar";
-        hbar.innerHTML = `<span>${Render.esc(h.header)}</span>`;
+        hbar.innerHTML = `<span>${h.untracked ? `<span class="pill-mini ok" style="margin-right:6px">NEW</span>` : ""}${Render.esc(h.header)}</span>`;
         const btns = document.createElement("div");
         btns.className = "row";
         const acc = document.createElement("button");
         acc.className = "btn sm ghost";
         acc.style.color = "var(--ok)";
-        acc.textContent = "Accept";
+        acc.textContent = h.untracked ? "Stage" : "Accept";
         acc.onclick = async () => {
-          const r = await api("/api/git/hunk", { method: "POST", body: JSON.stringify({ patch: h.patch, reverse: false }) });
+          const r = await api("/api/git/hunk", { method: "POST", body: JSON.stringify({ id: h.id, reverse: false }) });
           toast(r.data.ok ? "Hunk staged" : (r.data.output || r.data.error));
           fileCache.delete(h.path);
           refreshDiff(); refreshGit();
@@ -414,10 +476,11 @@
         const rej = document.createElement("button");
         rej.className = "btn sm ghost";
         rej.style.color = "var(--err)";
-        rej.textContent = "Reject";
+        rej.textContent = h.untracked ? "Delete" : "Reject";
         rej.onclick = async () => {
-          const r = await api("/api/git/hunk", { method: "POST", body: JSON.stringify({ patch: h.patch, reverse: true }) });
-          toast(r.data.ok ? "Hunk reverted" : (r.data.output || r.data.error));
+          if (h.untracked && !confirm(`Delete untracked file ${h.path}?`)) return;
+          const r = await api("/api/git/hunk", { method: "POST", body: JSON.stringify({ id: h.id, reverse: true }) });
+          toast(r.data.ok ? (h.untracked ? "Deleted" : "Hunk reverted") : (r.data.output || r.data.error));
           fileCache.delete(h.path);
           refreshDiff(); refreshGit();
         };
@@ -511,6 +574,10 @@
       badges.appendChild(sp);
     });
     setRunning(Boolean(data.running));
+    $("chat-turns-badge").textContent = data.chat_turns ? `${data.chat_turns} turn${data.chat_turns === 1 ? "" : "s"}` : "";
+    if (s.ollama_embed_model && !$("set-ollama-embed").value) {
+      $("set-ollama-embed").value = s.ollama_embed_model;
+    }
     if (data.pending_plan) showPlanApproval(data.pending_plan);
     if (data.pending_approval) showApproval(data.pending_approval);
   }
@@ -735,6 +802,40 @@
       setRunning(false);
       $("plan-card").classList.add("hidden");
       $("approval-card").classList.add("hidden");
+      loadStatus();
+    });
+    es.addEventListener("chat_reset", () => {
+      $("chat-turns-badge").textContent = "";
+      const empty = $("agent-empty");
+      $("timeline").innerHTML = "";
+      if (empty) { $("timeline").appendChild(empty); empty.classList.remove("hidden"); }
+    });
+    es.addEventListener("parallel_started", (e) => {
+      const d = JSON.parse(e.data).data;
+      parallelById.clear();
+      $("parallel-results").innerHTML = `<div class="muted">Running ${d.count} isolated worktree task(s)…</div>`;
+    });
+    es.addEventListener("parallel_progress", (e) => {
+      const item = JSON.parse(e.data).data;
+      parallelById.set(item.id, item);
+      renderParallelResults(Array.from(parallelById.values()));
+    });
+    es.addEventListener("parallel_finished", (e) => {
+      const d = JSON.parse(e.data).data;
+      renderParallelResults(d.results || []);
+      toast("Parallel worktree batch finished");
+    });
+  }
+
+  function renderParallelResults(results) {
+    const box = $("parallel-results");
+    box.innerHTML = "";
+    results.forEach((it) => {
+      const ok = it.status === "VERIFIED_PASS";
+      const d = document.createElement("div");
+      d.className = `verdict-row ${ok ? "ok" : ""}`;
+      d.innerHTML = `<div class="row" style="justify-content:space-between"><span class="row"><span class="pill-mini ${ok ? "ok" : "warn"}">${Render.esc(it.status)}</span><span class="mono">${Render.esc(it.id)}</span></span><span class="faint mono">${it.wall_time_seconds}s</span></div><div class="muted" style="font-size:12px">${Render.esc(it.task)} — ${Render.esc(it.reason)}</div>`;
+      box.appendChild(d);
     });
   }
 
@@ -818,6 +919,37 @@
     if (p && fileCache.has(p)) navigator.clipboard.writeText(fileCache.get(p).content).then(() => toast("Copied"));
   };
   $("btn-copy-wt").onclick = () => navigator.clipboard.writeText(lastWalkthroughRaw).then(() => toast("Copied Markdown"));
+  $("btn-edit-mode").onclick = () => {
+    if (!getActiveFilePath()) return toast("Open a file first.");
+    editMode = !editMode;
+    syncEditModeUI();
+    if (editMode) $("code-editor").focus();
+  };
+  $("btn-save-file").onclick = saveActiveFile;
+  $("btn-check-diags").onclick = () => {
+    const rel = getActiveFilePath();
+    if (!rel) return toast("Open a file first.");
+    runDiagnostics(rel, false);
+  };
+  $("code-editor").addEventListener("input", () => {
+    const rel = getActiveFilePath();
+    if (!rel) return;
+    dirtyFiles.add(rel);
+    syncEditModeUI();
+    renderTabs();
+  });
+  $("code-editor").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      saveActiveFile();
+    }
+  });
+  $("btn-new-chat").onclick = async () => {
+    const emptyClone = $("agent-empty");
+    await api("/api/chat/new", { method: "POST" });
+    if (emptyClone) emptyClone.classList.remove("hidden");
+    toast("Started new conversation");
+  };
 
   // Custom composer dropdowns & toggles
   $("btn-mode-pick").onclick = (e) => {
@@ -984,17 +1116,10 @@
   $("btn-run-parallel").onclick = async () => {
     const lines = $("parallel-input").value.split("\n").map((s) => s.trim()).filter(Boolean);
     if (!lines.length) return toast("Add at least 1 task line.");
-    const box = $("parallel-results");
-    box.innerHTML = `<div class="muted">Running ${lines.length} worktree(s)…</div>`;
     const r = await api("/api/parallel", { method: "POST", body: JSON.stringify({ tasks: lines.map((t, i) => ({ id: `wt_${i + 1}`, task: t })) }) });
-    box.innerHTML = "";
-    (r.data.results || []).forEach((it) => {
-      const ok = it.status === "VERIFIED_PASS";
-      const d = document.createElement("div");
-      d.className = `verdict-row ${ok ? "ok" : ""}`;
-      d.innerHTML = `<div class="row" style="justify-content:space-between"><span class="row"><span class="pill-mini ${ok ? "ok" : "warn"}">${Render.esc(it.status)}</span><span class="mono">${Render.esc(it.id)}</span></span><span class="faint mono">${it.wall_time_seconds}s</span></div><div class="muted" style="font-size:12px">${Render.esc(it.task)} — ${Render.esc(it.reason)}</div>`;
-      box.appendChild(d);
-    });
+    if (!r.ok) return toast(r.data.message || r.data.error || "Failed to start parallel batch");
+    toast(r.data.message || "Parallel batch started");
+    $("parallel-results").innerHTML = `<div class="muted">Running ${lines.length} isolated worktree task(s)… streaming progress via SSE.</div>`;
   };
 
   $("btn-save-rules").onclick = async () => {
@@ -1014,17 +1139,32 @@
   const runTerm = async () => {
     const cmd = $("term-input").value.trim();
     if (!cmd) return;
+    termHistory.push(cmd);
+    termHistIdx = termHistory.length;
     $("term-input").value = "";
     const out = $("term-output");
-    out.textContent += `\n❯ ${cmd}\n`;
+    out.textContent += `\n${$("term-cwd").textContent} ❯ ${cmd}\n`;
     const r = await api("/api/terminal", { method: "POST", body: JSON.stringify({ command: cmd }) });
+    if (r.data.cwd) $("term-cwd").textContent = r.data.cwd;
     out.textContent += r.data.execution
       ? (r.data.execution.combined_tail || `(exit ${r.data.execution.exit_code})`) + "\n"
       : `[blocked] ${r.data.error}\n`;
     out.scrollTop = out.scrollHeight;
   };
   $("btn-term-run").onclick = runTerm;
-  $("term-input").addEventListener("keydown", (e) => { if (e.key === "Enter") runTerm(); });
+  $("term-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { runTerm(); return; }
+    if (e.key === "ArrowUp" && termHistory.length) {
+      e.preventDefault();
+      termHistIdx = Math.max(0, termHistIdx - 1);
+      $("term-input").value = termHistory[termHistIdx] || "";
+    }
+    if (e.key === "ArrowDown" && termHistory.length) {
+      e.preventDefault();
+      termHistIdx = Math.min(termHistory.length, termHistIdx + 1);
+      $("term-input").value = termHistory[termHistIdx] || "";
+    }
+  });
 
   // Settings
   const openSettings = () => { loadStatus(); $("settings-modal").classList.remove("hidden"); };
@@ -1046,6 +1186,7 @@
       OPENAI_API_KEY: $("set-openai").value,
       ANTHROPIC_API_KEY: $("set-anthropic").value,
       OLLAMA_MODEL: $("set-ollama").value,
+      OLLAMA_EMBED_MODEL: $("set-ollama-embed").value,
     };
     const r = await api("/api/settings", { method: "POST", body: JSON.stringify({ values }) });
     $("settings-msg").textContent = r.data.ok ? `Saved: ${(r.data.updated_keys || []).join(", ")}` : (r.data.error || "No changes");
@@ -1065,6 +1206,8 @@
   window.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "p")) { e.preventDefault(); openPalette(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") { e.preventDefault(); $("btn-toggle-side").click(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "e" && getActiveFilePath()) { e.preventDefault(); $("btn-edit-mode").click(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && editMode) { e.preventDefault(); saveActiveFile(); }
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); switchSide("search"); $("search-input").focus(); }
     if ((e.ctrlKey || e.metaKey) && e.key === "`") { e.preventDefault(); $("btn-terminal").click(); }
     if (e.key === "Escape") { $("palette-modal").classList.add("hidden"); $("settings-modal").classList.add("hidden"); closePopover(); }

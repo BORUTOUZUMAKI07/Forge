@@ -315,6 +315,22 @@ kbd {
 
 /* Code Viewer */
 .code-scroll { flex: 1; overflow: auto; background: var(--bg-app); padding-top: 4px; }
+.code-edit-wrap { flex: 1; display: flex; min-height: 0; background: var(--bg-app); }
+.code-editor {
+  flex: 1; width: 100%; border: none; outline: none; resize: none;
+  padding: 10px 18px 18px 20px; background: var(--bg-app); color: var(--text);
+  font-family: var(--mono); font-size: 12.2px; line-height: 1.62; tab-size: 4;
+}
+.diag-strip {
+  max-height: 132px; overflow-y: auto; border-top: 1px solid var(--line);
+  background: var(--bg-chrome); padding: 6px 12px; font-family: var(--mono);
+  font-size: 11px; display: flex; flex-direction: column; gap: 3px;
+}
+.diag-row { display: flex; align-items: baseline; gap: 8px; color: var(--text-soft); }
+.diag-row.sev-1 .diag-tag { color: var(--err); }
+.diag-row.sev-2 .diag-tag { color: var(--warn); }
+.diag-tag { flex-shrink: 0; font-weight: 600; }
+.dirty-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
 .code-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.2px; line-height: 1.62; }
 .code-table td { padding: 0; vertical-align: top; }
 .code-table td.ln {

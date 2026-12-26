@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import importlib.util
+import ipaddress
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from forge.safety.redact import redact_text
 from forge.tools.base import Tool, ToolContext
+from forge.tools.web_fetch import validate_public_url
 from forge.types import ToolResult
 
 
@@ -17,12 +21,37 @@ def is_playwright_available() -> bool:
     return importlib.util.find_spec("playwright") is not None
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    lowered = hostname.strip().lower().rstrip(".")
+    if lowered == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(lowered).is_loopback
+    except ValueError:
+        return False
+
+
 def _validate_target_url(raw_url: str) -> str:
+    """Allow loopback (`127.0.0.1`/`localhost`/`::1`) or validated public http/https URLs.
+
+    Blocks non-http schemes, embedded credentials, RFC1918 LAN targets, and cloud metadata IPs.
+    """
     url = raw_url.strip()
     parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"Unsupported URL for browser_check: {raw_url!r} (expected http/https).")
+    if parsed.username or parsed.password:
+        raise ValueError("browser_check blocks URLs containing embedded credentials.")
+    if _is_loopback_host(parsed.hostname):
+        return url
+    validate_public_url(url)
     return url
+
+
+def _unique_screenshot_path(base_dir: Path) -> Path:
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    suffix = uuid.uuid4().hex[:6]
+    return base_dir / f"browser_check_{stamp}_{suffix}.png"
 
 
 def run_browser_check(
@@ -85,7 +114,7 @@ def run_browser_check(
 class BrowserCheckTool(Tool):
     name = "browser_check"
     description = (
-        "Open a localhost or web URL in headless Chromium (optional Playwright) to check "
+        "Open a localhost or public web URL in headless Chromium (optional Playwright) to check "
         "HTTP status, page title, console errors, uncaught errors, and capture a screenshot."
     )
     mutating = False
@@ -98,7 +127,7 @@ class BrowserCheckTool(Tool):
                 "save_screenshot": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Save a full-page screenshot under .forge/screenshots/.",
+                    "description": "Save a unique timestamped screenshot under .forge/screenshots/.",
                 },
             },
             "required": ["url"],
@@ -110,7 +139,7 @@ class BrowserCheckTool(Tool):
             return ToolResult(ok=False, error="url is required")
         save_shot = bool(args.get("save_screenshot", False))
         shot_path = (
-            ctx.jail.repo_root / ctx.config.forge_dir / "screenshots" / "browser_check.png"
+            _unique_screenshot_path(ctx.jail.repo_root / ctx.config.forge_dir / "screenshots")
             if save_shot
             else None
         )

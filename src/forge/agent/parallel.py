@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -49,17 +51,29 @@ def run_parallel_tasks(
     max_workers: int = 3,
     gateway: Any = None,
     explicit_approve_ask: bool = False,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[ParallelTaskResult], None] | None = None,
 ) -> list[ParallelTaskResult]:
     """Run up to `max_workers` tasks concurrently in isolated temporary git worktrees.
 
     Each task gets its own temporary worktree, its own `.forge/lock`, and its own
     `AgentRunner` instance so tasks cannot clobber each other or the main working tree.
+    Concurrent `apply_on_pass` merges are serialized behind a shared `apply_lock`.
     """
     resolved_root = repo_root.resolve()
     capped_workers = max(1, min(int(max_workers), 5, max(1, len(tasks))))
+    apply_lock = threading.Lock()
 
     def _run_one(spec: ParallelTaskSpec) -> ParallelTaskResult:
         t0 = time.perf_counter()
+        if cancel_event is not None and cancel_event.is_set():
+            return ParallelTaskResult(
+                id=spec.id,
+                task=redact_text(spec.task),
+                status=VerdictStatus.CANCELLED.value,
+                reason="Cancelled before worktree start.",
+                wall_time_seconds=0.0,
+            )
         wt = WorktreeSandbox(resolved_root)
         wt_path: Path | None = None
         runner: AgentRunner | None = None
@@ -77,6 +91,7 @@ def run_parallel_tasks(
                 gateway=gateway,
                 callbacks=AgentCallbacks(),
                 explicit_approve_ask=explicit_approve_ask,
+                cancel_event=cancel_event,
             )
             verdict = runner.run(
                 spec.task,
@@ -86,7 +101,8 @@ def run_parallel_tasks(
             applied = False
             if spec.apply_on_pass and verdict.status == VerdictStatus.VERIFIED_PASS:
                 try:
-                    wt.apply_to_main()
+                    with apply_lock:
+                        wt.apply_to_main()
                     applied = True
                 except Exception as apply_exc:
                     return ParallelTaskResult(
@@ -134,5 +150,8 @@ def run_parallel_tasks(
         futures = {pool.submit(_run_one, spec): idx for idx, spec in enumerate(tasks)}
         for fut in concurrent.futures.as_completed(futures):
             idx = futures[fut]
-            results_by_idx[idx] = fut.result()
+            res = fut.result()
+            results_by_idx[idx] = res
+            if on_progress is not None:
+                on_progress(res)
     return [results_by_idx[i] for i in range(len(tasks))]
