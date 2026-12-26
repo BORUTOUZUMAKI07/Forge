@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import heapq
 import json
 import math
+import operator
 import os
 import re
 import sqlite3
@@ -71,15 +73,18 @@ def _hash_embed(text: str, *, dim: int = _HASH_DIM) -> list[float]:
     return vec
 
 
-def _cosine(a: list[float], b: list[float]) -> float:
+def _normalize(vec: list[float]) -> tuple[float, ...]:
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm <= 0.0:
+        return tuple(0.0 for _ in vec)
+    inv = 1.0 / norm
+    return tuple(x * inv for x in vec)
+
+
+def _dot(a: tuple[float, ...], b: tuple[float, ...]) -> float:
     if len(a) != len(b) or not a:
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
-    if na == 0.0 or nb == 0.0:
-        return 0.0
-    return dot / (na * nb)
+    return float(sum(map(operator.mul, a, b)))
 
 
 def _ollama_embed(
@@ -118,9 +123,12 @@ class LocalEmbeddingStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.ollama_base_url = ollama_base_url.strip()
         self.ollama_embed_model = ollama_embed_model.strip()
-        self._vec_cache: dict[str, tuple[str, str, list[float]]] = {}
+        self._vec_cache: dict[str, tuple[str, str, tuple[float, ...]]] = {}
         self._conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA temp_store=MEMORY;")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS embeddings (
@@ -176,6 +184,7 @@ class LocalEmbeddingStore:
         *,
         mtime_ns: int = 0,
         size: int = 0,
+        _commit: bool = True,
     ) -> str:
         """Index or refresh one repo-relative file's embedding vector."""
         chash = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
@@ -185,23 +194,26 @@ class LocalEmbeddingStore:
         if row is not None and str(row["content_hash"]) == chash:
             return str(row["backend"])
         backend, vec = self._embed(text)
-        blob = _pack_vector(vec)
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO embeddings (path, content_hash, backend, vector_json, vector_blob, mtime_ns, size)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(path) DO UPDATE SET
-                    content_hash = excluded.content_hash,
-                    backend = excluded.backend,
-                    vector_json = excluded.vector_json,
-                    vector_blob = excluded.vector_blob,
-                    mtime_ns = excluded.mtime_ns,
-                    size = excluded.size
-                """,
-                (rel_path, chash, backend, "", blob, mtime_ns, size),
-            )
-        self._vec_cache[rel_path] = (chash, backend, vec)
+        unit_vec = _normalize(vec)
+        blob = _pack_vector(list(unit_vec))
+        params = (rel_path, chash, backend, "", blob, mtime_ns, size)
+        sql = """
+            INSERT INTO embeddings (path, content_hash, backend, vector_json, vector_blob, mtime_ns, size)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                content_hash = excluded.content_hash,
+                backend = excluded.backend,
+                vector_json = excluded.vector_json,
+                vector_blob = excluded.vector_blob,
+                mtime_ns = excluded.mtime_ns,
+                size = excluded.size
+        """
+        if _commit:
+            with self._conn:
+                self._conn.execute(sql, params)
+        else:
+            self._conn.execute(sql, params)
+        self._vec_cache[rel_path] = (chash, backend, unit_vec)
         return backend
 
     def index_repo_incremental(
@@ -221,43 +233,46 @@ class LocalEmbeddingStore:
         seen: set[str] = set()
         indexed = 0
         skipped = 0
-        for dirpath, dirnames, filenames in os.walk(repo_root):
-            dirnames[:] = sorted(d for d in dirnames if d not in ignored_dirs)
-            for fname in sorted(filenames):
+        with self._conn:
+            for dirpath, dirnames, filenames in os.walk(repo_root):
+                dirnames[:] = sorted(d for d in dirnames if d not in ignored_dirs)
+                for fname in sorted(filenames):
+                    if len(seen) >= max_files:
+                        break
+                    fp = Path(dirpath) / fname
+                    if fp.suffix.lower() not in suffixes:
+                        continue
+                    try:
+                        rel = fp.relative_to(repo_root).as_posix()
+                        st = fp.stat()
+                    except OSError:
+                        continue
+                    seen.add(rel)
+                    prev = known.get(rel)
+                    if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
+                        skipped += 1
+                        continue
+                    with contextlib.suppress(OSError):
+                        text = fp.read_text(encoding="utf-8", errors="replace")[:max_bytes_per_file]
+                        self.index_text(
+                            rel, text, mtime_ns=st.st_mtime_ns, size=st.st_size, _commit=False
+                        )
+                        indexed += 1
                 if len(seen) >= max_files:
                     break
-                fp = Path(dirpath) / fname
-                if fp.suffix.lower() not in suffixes:
-                    continue
-                try:
-                    rel = fp.relative_to(repo_root).as_posix()
-                    st = fp.stat()
-                except OSError:
-                    continue
-                seen.add(rel)
-                prev = known.get(rel)
-                if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
-                    skipped += 1
-                    continue
-                with contextlib.suppress(OSError):
-                    text = fp.read_text(encoding="utf-8", errors="replace")[:max_bytes_per_file]
-                    self.index_text(rel, text, mtime_ns=st.st_mtime_ns, size=st.st_size)
-                    indexed += 1
-            if len(seen) >= max_files:
-                break
-        removed = [p for p in known if p not in seen]
-        if removed:
-            with self._conn:
+            removed = [p for p in known if p not in seen]
+            if removed:
                 self._conn.executemany(
                     "DELETE FROM embeddings WHERE path = ?", [(p,) for p in removed]
                 )
-            for p in removed:
-                self._vec_cache.pop(p, None)
+        for p in removed:
+            self._vec_cache.pop(p, None)
         return {"indexed": indexed, "skipped": skipped, "removed": len(removed)}
 
     def search(self, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
-        """Return top-`limit` most similar indexed files ordered by cosine score."""
-        q_backend, q_vec = self._embed(query)
+        """Return top-`limit` most similar indexed files using unit-vector dot product & top-K heap."""
+        q_backend, q_raw = self._embed(query)
+        q_vec = _normalize(q_raw)
         rows = self._conn.execute(
             "SELECT path, content_hash, backend, vector_blob, vector_json FROM embeddings"
         ).fetchall()
@@ -274,17 +289,15 @@ class LocalEmbeddingStore:
             else:
                 blob = row["vector_blob"]
                 if blob:
-                    vec = _unpack_vector(bytes(blob))
+                    vec = _normalize(_unpack_vector(bytes(blob)))
                 else:
                     try:
-                        vec = [float(x) for x in json.loads(str(row["vector_json"]))]
+                        vec = _normalize([float(x) for x in json.loads(str(row["vector_json"]))])
                     except Exception:
                         continue
                 self._vec_cache[path] = (chash, backend, vec)
-            score = _cosine(q_vec, vec)
+            score = _dot(q_vec, vec)
             if score > 0.0:
                 scored.append((score, path, backend))
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        return [
-            {"path": p, "score": round(s, 4), "backend": b} for s, p, b in scored[: max(1, limit)]
-        ]
+        top = heapq.nsmallest(max(1, limit), scored, key=lambda item: (-item[0], item[1]))
+        return [{"path": p, "score": round(s, 4), "backend": b} for s, p, b in top]

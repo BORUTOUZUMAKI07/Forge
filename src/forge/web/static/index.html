@@ -155,7 +155,11 @@
           <table id="code-table" class="code-table"><tbody></tbody></table>
         </div>
         <div id="code-edit-wrap" class="code-edit-wrap hidden">
-          <textarea id="code-editor" class="code-editor" spellcheck="false"></textarea>
+          <div id="code-edit-gutter" class="code-edit-gutter" aria-hidden="true"></div>
+          <div class="code-edit-stage">
+            <pre id="code-edit-hl" class="code-edit-hl" aria-hidden="true"></pre>
+            <textarea id="code-editor" class="code-editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+          </div>
         </div>
         <div id="diag-strip" class="diag-strip hidden"></div>
       </div>

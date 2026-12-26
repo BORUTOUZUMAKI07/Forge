@@ -203,7 +203,12 @@
       return;
     }
     if (tab.kind === "file") {
-      renderFileContent(tab.path);
+      if (fileCache.has(tab.path)) {
+        renderFileContent(tab.path);
+      } else {
+        openFile(tab.path);
+        return;
+      }
       showView("code");
     } else {
       showView(tab.kind);
@@ -249,7 +254,17 @@
       .join("");
     $("sb-file-info").textContent = `${cached.lang} · ${lines.length} lines`;
     $("code-editor").value = cached.content;
+    syncEditOverlay();
     syncEditModeUI();
+  }
+
+  function syncEditOverlay() {
+    const rel = getActiveFilePath();
+    const lang = rel ? Icons.langFromPath(rel) : "text";
+    const val = $("code-editor").value;
+    const lines = val.split("\n");
+    $("code-edit-hl").innerHTML = lines.map((ln) => Render.highlightLine(ln, lang)).join("\n") + "\n";
+    $("code-edit-gutter").textContent = lines.map((_, i) => String(i + 1)).join("\n");
   }
 
   function syncEditModeUI() {
@@ -935,13 +950,33 @@
     const rel = getActiveFilePath();
     if (!rel) return;
     dirtyFiles.add(rel);
+    syncEditOverlay();
     syncEditModeUI();
     renderTabs();
+  });
+  $("code-editor").addEventListener("scroll", () => {
+    const ed = $("code-editor");
+    $("code-edit-hl").scrollTop = ed.scrollTop;
+    $("code-edit-hl").scrollLeft = ed.scrollLeft;
+    $("code-edit-gutter").scrollTop = ed.scrollTop;
   });
   $("code-editor").addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
       saveActiveFile();
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const ed = $("code-editor");
+      const start = ed.selectionStart;
+      const end = ed.selectionEnd;
+      ed.value = ed.value.slice(0, start) + "    " + ed.value.slice(end);
+      ed.selectionStart = ed.selectionEnd = start + 4;
+      dirtyFiles.add(getActiveFilePath());
+      syncEditOverlay();
+      syncEditModeUI();
+      renderTabs();
     }
   });
   $("btn-new-chat").onclick = async () => {
