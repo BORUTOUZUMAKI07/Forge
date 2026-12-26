@@ -10,7 +10,12 @@ from typing import Any
 from forge.config import ForgeConfig
 from forge.errors import ConfigError, ProviderError
 from forge.gateway.anthropic import AnthropicProvider
-from forge.gateway.base import ModelProvider, count_tokens_estimate, redact_messages
+from forge.gateway.base import (
+    ModelProvider,
+    count_tokens_estimate,
+    parse_token_limit_from_413,
+    redact_messages,
+)
 from forge.gateway.budget import BudgetGuard
 from forge.gateway.cache import ResponseCache
 from forge.gateway.capabilities import get_capabilities
@@ -40,6 +45,60 @@ def _compact_provider_error(exc: ProviderError, *, max_chars: int = 240) -> str:
     if len(collapsed) <= max_chars:
         return collapsed
     return collapsed[: max_chars - 3] + "..."
+
+
+_TRIM_MARKER = "\n\n[... context trimmed to fit provider token limit ...]\n\n"
+
+
+def _trim_middle(text: str, max_chars: int) -> str:
+    """Preserve head (instructions) and tail (latest context/errors) when shrinking."""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= len(_TRIM_MARKER) + 40:
+        return text[: max(0, max_chars)]
+    usable = max_chars - len(_TRIM_MARKER)
+    head = int(usable * 0.55)
+    tail = usable - head
+    return text[:head] + _TRIM_MARKER + text[-tail:]
+
+
+def _shrink_messages_for_token_limit(
+    messages: Sequence[Message],
+    *,
+    target_tokens: int,
+    tool_overhead_tokens: int = 0,
+) -> list[Message]:
+    """Return a compacted copy of `messages` sized for a low-TPM provider limit.
+
+    Never drops messages or changes role/tool_call_id structure; only trims oversized
+    message bodies (starting with the largest non-system messages).
+    """
+    sys_tokens = sum(count_tokens_estimate(m.content) for m in messages if m.role == "system")
+    # Reserve headroom for output/JSON overhead and use conservative chars/token (~2.2) so a 413 retry fits.
+    budget_tokens = max(400, int(target_tokens * 0.72) - tool_overhead_tokens - sys_tokens)
+    total_char_budget = max(1200, budget_tokens * 3)
+    out = list(messages)
+    non_sys_indices = [i for i, m in enumerate(out) if m.role != "system"]
+    if not non_sys_indices:
+        return out
+    current_chars = sum(len(out[i].content) for i in non_sys_indices)
+    if current_chars <= total_char_budget:
+        # Even if chars look small, apply a strict 50% trim so a 413 retry actually shrinks.
+        total_char_budget = max(800, int(current_chars * 0.5))
+    overage = current_chars - total_char_budget
+    # Trim largest messages first while preserving a readable floor per message.
+    by_size = sorted(non_sys_indices, key=lambda i: len(out[i].content), reverse=True)
+    for i in by_size:
+        if overage <= 0:
+            break
+        orig = out[i].content
+        if len(orig) <= 400:
+            continue
+        cut = min(overage, len(orig) - 400)
+        new_text = _trim_middle(orig, len(orig) - cut)
+        out[i] = out[i].model_copy(update={"content": new_text})
+        overage -= max(0, len(orig) - len(new_text))
+    return out
 
 
 class ModelGateway:
@@ -322,6 +381,7 @@ class ModelGateway:
         errors: list[str] = []
         prior_partial_emitted = False
 
+        tool_overhead = count_tokens_estimate(_json.dumps(tool_specs)) if tool_specs else 0
         for idx, provider in enumerate(candidates):
             chosen_model = self._resolve_model(provider, model, fast=fast, is_primary=(idx == 0))
             if self.cooldown is not None:
@@ -332,7 +392,9 @@ class ModelGateway:
                         f"cooldown {remaining:.0f}s" + (f" ({reason})" if reason else "")
                     )
                     continue
-            for attempt in range(self.max_retries + 1):
+            provider_messages = safe_messages
+            shrunk_for_provider = False
+            for attempt in range(self.max_retries + 2):
                 attempt_emitted = False
                 if on_delta is not None:
                     if prior_partial_emitted:
@@ -363,7 +425,7 @@ class ModelGateway:
                 try:
                     if on_delta is not None:
                         response, tool_calls = provider.complete_stream_with_tools(
-                            safe_messages,
+                            provider_messages,
                             tool_specs,
                             on_delta=active_delta,
                             model=chosen_model,
@@ -373,7 +435,7 @@ class ModelGateway:
                         )
                     else:
                         response, tool_calls = provider.complete_with_tools(
-                            safe_messages,
+                            provider_messages,
                             tool_specs,
                             model=chosen_model,
                             temperature=temp,
@@ -391,6 +453,30 @@ class ModelGateway:
                     errors.append(
                         f"{provider.name}({chosen_model}): {_compact_provider_error(exc)}"
                     )
+                    if (
+                        (exc.status_code == 413 or exc.error_kind == "request_too_large")
+                        and not shrunk_for_provider
+                        and not attempt_emitted
+                    ):
+                        target = parse_token_limit_from_413(exc.message) or max(
+                            3000, int(est_prompt * 0.5)
+                        )
+                        shrunk = _shrink_messages_for_token_limit(
+                            provider_messages,
+                            target_tokens=target,
+                            tool_overhead_tokens=tool_overhead,
+                        )
+                        if sum(len(m.content) for m in shrunk) < sum(
+                            len(m.content) for m in provider_messages
+                        ):
+                            provider_messages = shrunk
+                            shrunk_for_provider = True
+                            continue
+                    if attempt >= self.max_retries:
+                        self._record_failure(
+                            exc, provider.name, chosen_model, retries_exhausted=True
+                        )
+                        break
                     delay = self._backoff_delay(exc, attempt, has_fallback=len(candidates) > 1)
                     if delay >= 0:
                         self._record_failure(
@@ -472,7 +558,9 @@ class ModelGateway:
                         on_delta(cached.text)
                     return cached
 
-            for attempt in range(self.max_retries + 1):
+            provider_messages = safe_messages
+            shrunk_for_provider = False
+            for attempt in range(self.max_retries + 2):
                 attempt_emitted = False
                 active_delta: Callable[[str], None] | None = None
                 if stream and on_delta is not None:
@@ -490,7 +578,7 @@ class ModelGateway:
                 try:
                     if stream:
                         response = provider.complete_stream(
-                            safe_messages,
+                            provider_messages,
                             on_delta=active_delta,
                             model=chosen_model,
                             temperature=temp,
@@ -499,7 +587,7 @@ class ModelGateway:
                         )
                     else:
                         response = provider.complete(
-                            safe_messages,
+                            provider_messages,
                             model=chosen_model,
                             temperature=temp,
                             max_tokens=max_tokens,
@@ -509,7 +597,7 @@ class ModelGateway:
                         self.cooldown.clear(provider.name, chosen_model)
                     if self.budget_guard is not None:
                         self.budget_guard.record_model_response(response)
-                    if self.cache is not None:
+                    if self.cache is not None and not shrunk_for_provider:
                         self.cache.put(
                             provider=provider.name,
                             model=chosen_model,
@@ -525,6 +613,30 @@ class ModelGateway:
                     errors.append(
                         f"{provider.name}({chosen_model}): {_compact_provider_error(exc)}"
                     )
+                    if (
+                        (exc.status_code == 413 or exc.error_kind == "request_too_large")
+                        and not shrunk_for_provider
+                        and not attempt_emitted
+                    ):
+                        target = parse_token_limit_from_413(exc.message) or max(
+                            3000, int(est_prompt * 0.5)
+                        )
+                        shrunk = _shrink_messages_for_token_limit(
+                            provider_messages,
+                            target_tokens=target,
+                            tool_overhead_tokens=0,
+                        )
+                        if sum(len(m.content) for m in shrunk) < sum(
+                            len(m.content) for m in provider_messages
+                        ):
+                            provider_messages = shrunk
+                            shrunk_for_provider = True
+                            continue
+                    if attempt >= self.max_retries:
+                        self._record_failure(
+                            exc, provider.name, chosen_model, retries_exhausted=True
+                        )
+                        break
                     delay = self._backoff_delay(exc, attempt, has_fallback=len(candidates) > 1)
                     if delay >= 0:
                         self._record_failure(

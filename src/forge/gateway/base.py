@@ -73,6 +73,21 @@ def parse_retry_after(resp: httpx.Response) -> float | None:
     return None
 
 
+_TPM_LIMIT_RE = re.compile(r"\blimit\s+([0-9]{3,7})\b", re.IGNORECASE)
+
+
+def parse_token_limit_from_413(body_snippet: str) -> int | None:
+    """Extract numeric token limit from an HTTP 413 message (e.g. Groq `Limit 8000`)."""
+    match = _TPM_LIMIT_RE.search(body_snippet)
+    if not match:
+        return None
+    try:
+        val = int(match.group(1))
+    except ValueError:
+        return None
+    return val if val >= 500 else None
+
+
 def classify_provider_error(status: int, body_snippet: str) -> str:
     """Return a concise machine-readable error classification (never echoes secrets)."""
     lowered = body_snippet.lower()
@@ -92,6 +107,8 @@ def classify_provider_error(status: int, body_snippet: str) -> str:
         ):
             return "quota"
         return "rate_limit"
+    if status == 413:
+        return "request_too_large"
     if status == 402:
         return "quota"
     if status in (401, 403):

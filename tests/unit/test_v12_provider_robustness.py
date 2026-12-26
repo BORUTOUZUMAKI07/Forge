@@ -14,7 +14,11 @@ from pydantic import BaseModel
 from forge.config import ForgeConfig
 from forge.errors import ProviderError, is_provider_unavailable
 from forge.eval.runner import run_eval_suite
-from forge.gateway.base import classify_provider_error, parse_retry_after
+from forge.gateway.base import (
+    classify_provider_error,
+    parse_retry_after,
+    parse_token_limit_from_413,
+)
 from forge.gateway.cooldown import ProviderCooldown
 from forge.gateway.groq import GroqProvider
 from forge.gateway.openrouter import OpenRouterProvider
@@ -58,10 +62,49 @@ def test_classify_provider_error() -> None:
     assert classify_provider_error(429, "quota exceeded") == "quota"
     assert classify_provider_error(429, "Rate limit exceeded: free-models-per-day") == "quota"
     assert classify_provider_error(429, "Rate limit reached on tokens per day (TPD)") == "quota"
+    assert classify_provider_error(413, "Request too large Limit 8000") == "request_too_large"
+    assert parse_token_limit_from_413("on TPM: Limit 8000, Requested 13178") == 8000
+    assert parse_token_limit_from_413("no numeric limit here") is None
     assert classify_provider_error(429, "rate limit reached") == "rate_limit"
     assert classify_provider_error(404, "model not found for account") == "model_not_found"
     assert classify_provider_error(401, "unauthorized") == "auth"
     assert classify_provider_error(503, "unavailable") == "server_error"
+
+
+def test_router_shrinks_prompt_on_413_without_mutating_fallback() -> None:
+    import json
+
+    seen_lens: list[tuple[str, int]] = []
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_len = len(body["messages"][-1]["content"])
+        seen_lens.append(("groq", user_len))
+        if user_len > 20000:
+            return httpx.Response(
+                413,
+                text=(
+                    '{"error":{"message":"Request too large for model `openai/gpt-oss-120b` '
+                    'on tokens per minute (TPM): Limit 8000, Requested 13178."}}'
+                ),
+                request=request,
+            )
+        return _ok_response("shrunk-ok", provider="groq")
+
+    groq = GroqProvider(
+        api_key="k1", client=httpx.Client(transport=httpx.MockTransport(groq_handler))
+    )
+    gw = ModelGateway({"groq": groq}, provider_order=("groq",), max_retries=0)
+    big_msg = "HEAD_INFO " + ("x" * 35000) + " TAIL_ERROR"
+    resp, _ = gw.complete_with_tools(
+        [Message(role="system", content="sys"), Message(role="user", content=big_msg)],
+        [],
+    )
+    assert resp.text == "shrunk-ok"
+    assert len(seen_lens) == 2
+    assert seen_lens[0][1] > 35000
+    assert seen_lens[1][1] < 20000
+    gw.close()
 
 
 def test_router_honors_retry_after_and_caps_backoff() -> None:
