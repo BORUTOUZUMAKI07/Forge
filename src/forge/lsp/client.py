@@ -244,6 +244,31 @@ class LSPClient:
                 return _unwrap_windows_shim(resolved, cmd[1:])
         return None
 
+    def _detect_tsserver_path(self) -> str | None:
+        """Locate workspace or global `typescript/lib` for `typescript-language-server`."""
+        local_lib = self.root_path / "node_modules" / "typescript" / "lib"
+        if (local_lib / "tsserver.js").is_file():
+            return str(local_lib)
+        candidates: list[Path] = []
+        for entry in self.command[1:]:
+            p = Path(entry)
+            if "typescript-language-server" in str(p).lower():
+                # Global npm layout: <npm_root>/typescript-language-server/lib/cli.mjs
+                # sibling:           <npm_root>/typescript/lib
+                for parent in p.parents:
+                    if parent.name.lower() == "node_modules":
+                        candidates.append(parent / "typescript" / "lib")
+                        break
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / "npm" / "node_modules" / "typescript" / "lib")
+        candidates.append(Path("/usr/local/lib/node_modules/typescript/lib"))
+        candidates.append(Path("/usr/lib/node_modules/typescript/lib"))
+        for cand in candidates:
+            if (cand / "tsserver.js").is_file():
+                return str(cand)
+        return None
+
     def start(self) -> dict[str, Any]:
         from forge.tools.shell import build_sanitized_env
 
@@ -261,14 +286,16 @@ class LSPClient:
         self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
         self._reader_thread.start()
         try:
-            init_result = self.request(
-                "initialize",
-                {
-                    "processId": None,
-                    "rootUri": self.root_path.as_uri(),
-                    "capabilities": {},
-                },
-            )
+            init_params: dict[str, Any] = {
+                "processId": None,
+                "rootUri": self.root_path.as_uri(),
+                "capabilities": {},
+            }
+            if any("typescript-language-server" in str(c).lower() for c in self.command):
+                ts_lib = self._detect_tsserver_path()
+                if ts_lib:
+                    init_params["initializationOptions"] = {"tsserver": {"path": ts_lib}}
+            init_result = self.request("initialize", init_params)
             # LSP spec requires sending `initialized` notification after `initialize` response.
             with contextlib.suppress(Exception):
                 self.notify("initialized", {})

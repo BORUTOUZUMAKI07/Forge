@@ -130,7 +130,8 @@ forge clean --repo .
 - `host` (default): sanitized subprocess env + command policy + workspace jail.
 - `worktree`: isolated temporary git worktree (supports `--apply-worktree` on `VERIFIED_PASS`).
 - `docker`: ephemeral network-isolated Docker container (requires Docker daemon).
-- `os`: native `bwrap` (Linux) or `sandbox-exec` (macOS). Fails closed (exit `5`) on Windows where those binaries are unavailable.
+- `os`: native `bwrap` (Linux / WSL2 Ubuntu) or `sandbox-exec` (macOS). Fails closed (exit `5`) on native Windows where those binaries are unavailable.
+- `win-restricted`: pure-Python Win32 Low-Integrity (`S-1-16-4096`) Restricted Token sandbox (blocks writes/deletes to medium-integrity files on Windows without Docker or WSL2).
 
 ### Exit Codes
 
@@ -175,7 +176,7 @@ All runtime state stays in `.forge/` inside the target repo:
 - `.forge/traces/<session_id>.jsonl` — redacted structured audit trace events.
 - `.forge/forge.log` — redacted JSONL log file.
 
-See [docs/architecture.md](docs/architecture.md), [docs/security.md](docs/security.md), [docs/runbook.md](docs/runbook.md), and [CHANGELOG.md](CHANGELOG.md).
+See [docs/architecture.md](docs/architecture.md), [docs/security.md](docs/security.md), [docs/runbook.md](docs/runbook.md), [docs/integrations.md](docs/integrations.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Limitations & Inherent Boundaries
 

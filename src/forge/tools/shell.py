@@ -232,20 +232,94 @@ def _kill_process_tree(pid: int) -> None:
                 killpg(getpgid(pid), sigkill)
 
 
-def _split_safe_and_chain(command: str, env: dict[str, str]) -> list[list[str]] | None:
-    """Split simple `cmd1 && cmd2` chains where every segment runs with `shell=False`."""
-    if "&&" not in command:
+def _split_top_level_operators(
+    command: str,
+) -> list[tuple[str, str]] | None:
+    """Split `command` on unquoted top-level `&&`, `||`, `;` into `(op_before, segment)` pairs.
+
+    Returns None when quotes are unbalanced.
+    """
+    segments: list[tuple[str, str]] = []
+    buf: list[str] = []
+    quote: str | None = None
+    prev_op = ""
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            elif ch == "\\" and quote == '"' and os.name != "nt" and i + 1 < n:
+                i += 1
+                buf.append(command[i])
+            i += 1
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if command[i : i + 2] in {"&&", "||"}:
+            seg = "".join(buf).strip()
+            if not seg:
+                return None
+            segments.append((prev_op, seg))
+            prev_op = command[i : i + 2]
+            buf.clear()
+            i += 2
+            continue
+        if ch == ";":
+            seg = "".join(buf).strip()
+            if not seg:
+                return None
+            segments.append((prev_op, seg))
+            prev_op = ";"
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if quote is not None:
         return None
-    parts = [p.strip() for p in command.split("&&")]
-    if len(parts) < 2 or any(not p for p in parts):
+    tail = "".join(buf).strip()
+    if not tail:
         return None
-    argvs: list[list[str]] = []
-    for part in parts:
-        argv = _can_run_without_shell(part, env)
+    segments.append((prev_op, tail))
+    return segments
+
+
+def _split_safe_command_chain(
+    command: str, env: dict[str, str]
+) -> list[tuple[str, list[list[str]]]] | None:
+    """Split quote-aware `&&`, `||`, `;` chains (including `|` pipeline stages) for `shell=False`."""
+    if not any(op in command for op in ("&&", "||", ";")):
+        return None
+    raw_segments = _split_top_level_operators(command)
+    if raw_segments is None or len(raw_segments) < 2:
+        return None
+    parsed: list[tuple[str, list[list[str]]]] = []
+    for op_before, seg in raw_segments:
+        pipe_stages = _split_safe_pipeline(seg, env)
+        if pipe_stages is not None:
+            parsed.append((op_before, pipe_stages))
+            continue
+        argv = _can_run_without_shell(seg, env)
         if argv is None:
             return None
-        argvs.append(argv)
-    return argvs
+        parsed.append((op_before, [argv]))
+    return parsed
+
+
+def _split_safe_and_chain(command: str, env: dict[str, str]) -> list[list[str]] | None:
+    """Split simple `cmd1 && cmd2` chains where every segment runs with `shell=False`."""
+    parsed = _split_safe_command_chain(command, env)
+    if parsed is None:
+        return None
+    if any(op not in {"", "&&"} or len(stages) != 1 for op, stages in parsed):
+        return None
+    return [stages[0] for _, stages in parsed]
 
 
 def _split_safe_pipeline(command: str, env: dict[str, str]) -> list[list[str]] | None:
@@ -475,7 +549,7 @@ def run_subprocess_command(
             cwd=cwd,
         )
     )
-    safe_chain = _split_safe_and_chain(command, sub_env)
+    safe_chain = _split_safe_command_chain(command, sub_env)
     safe_pipe = None if safe_chain is not None else _split_safe_pipeline(command, sub_env)
     if safe_pipe is not None:
         exit_code, stdout, stderr, timed_out = _exec_safe_pipeline(
@@ -489,20 +563,32 @@ def run_subprocess_command(
         err_parts: list[str] = []
         exit_code = 0
         deadline = time.monotonic() + max(0.0, timeout_seconds)
-        for seg_argv in safe_chain:
+        for op_before, stages in safe_chain:
+            if op_before == "&&" and exit_code != 0:
+                continue
+            if op_before == "||" and exit_code == 0:
+                continue
             remaining = max(0.01, deadline - time.monotonic())
-            exit_code, s_out, s_err, timed_out = _exec_single_popen(
-                seg_argv,
-                use_shell=False,
-                cwd=cwd,
-                sub_env=sub_env,
-                timeout_seconds=remaining,
-            )
+            if len(stages) > 1:
+                exit_code, s_out, s_err, timed_out = _exec_safe_pipeline(
+                    stages,
+                    cwd=cwd,
+                    sub_env=sub_env,
+                    timeout_seconds=remaining,
+                )
+            else:
+                exit_code, s_out, s_err, timed_out = _exec_single_popen(
+                    stages[0],
+                    use_shell=False,
+                    cwd=cwd,
+                    sub_env=sub_env,
+                    timeout_seconds=remaining,
+                )
             if s_out:
                 out_parts.append(s_out)
             if s_err:
                 err_parts.append(s_err)
-            if timed_out or exit_code != 0:
+            if timed_out:
                 break
         stdout = "".join(out_parts)
         stderr = "".join(err_parts)

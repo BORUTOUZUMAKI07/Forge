@@ -56,6 +56,7 @@ from forge.safety.path_policy import is_sensitive_read_path, validate_session_id
 from forge.safety.redact import redact_obj, redact_text
 from forge.sandbox.container import DockerSandbox
 from forge.sandbox.os_sandbox import OSSandbox
+from forge.sandbox.win_sandbox import WindowsRestrictedSandbox
 from forge.sandbox.worktree import WorktreeSandbox
 from forge.store.db import ForgeStore
 from forge.store.lock import atomic_write_text
@@ -197,7 +198,7 @@ def _warn_workspace_hygiene(repo_root: Path) -> None:
 
 def _resolve_command_sandbox(
     sandbox: str, repo_root: Path, *, allow_network: bool = False
-) -> DockerSandbox | OSSandbox | None:
+) -> DockerSandbox | OSSandbox | WindowsRestrictedSandbox | None:
     choice = sandbox.strip().lower()
     if choice in {"host", "worktree", ""}:
         return None
@@ -209,16 +210,27 @@ def _resolve_command_sandbox(
                 hint="Use `--sandbox host`, `--sandbox worktree`, or install Docker.",
             )
         return ds
+    if choice == "win-restricted":
+        wsb = WindowsRestrictedSandbox(repo_root)
+        if not wsb.is_available():
+            raise ConfigError(
+                "Windows restricted-token sandbox is only available on Windows.",
+                hint="Use `--sandbox os` (bwrap/sandbox-exec) or `--sandbox docker`.",
+            )
+        return wsb
     if choice == "os":
         os_sb = OSSandbox(repo_root, network_enabled=allow_network)
         if not os_sb.is_available():
             raise ConfigError(
                 "Native OS sandbox (bwrap / sandbox-exec) is unavailable on this platform.",
-                hint="Use `--sandbox docker`, `--sandbox worktree`, or `--sandbox host`.",
+                hint=(
+                    "Use `--sandbox win-restricted`, `--sandbox docker`, "
+                    "`--sandbox worktree`, or `--sandbox host`."
+                ),
             )
         return os_sb
     raise ConfigError(
-        f"Invalid --sandbox value: {sandbox!r} (expected host|worktree|docker|os).",
+        f"Invalid --sandbox value: {sandbox!r} (expected host|worktree|docker|os|win-restricted).",
     )
 
 
@@ -496,7 +508,7 @@ def run(
     sandbox: str = typer.Option(
         "host",
         "--sandbox",
-        help="Command execution sandbox: host | worktree | docker | os.",
+        help="Command execution sandbox: host | worktree | docker | os | win-restricted.",
     ),
     mcp_cmd: str | None = typer.Option(
         None,
@@ -528,9 +540,10 @@ def run(
         raise typer.Exit(code=5)
 
     sandbox_mode = sandbox.strip().lower()
-    if sandbox_mode not in {"host", "worktree", "docker", "os"}:
+    if sandbox_mode not in {"host", "worktree", "docker", "os", "win-restricted"}:
         console.print(
-            f"[bold red]Invalid --sandbox value:[/bold red] {sandbox} (expected host|worktree|docker|os)"
+            f"[bold red]Invalid --sandbox value:[/bold red] {escape(sandbox)} "
+            "(expected host|worktree|docker|os|win-restricted)"
         )
         raise typer.Exit(code=5)
 
@@ -539,7 +552,7 @@ def run(
     configure_logging(log_file=forge_dir / "forge.log")
 
     wt_sandbox: WorktreeSandbox | None = None
-    cmd_sb: DockerSandbox | OSSandbox | None = None
+    cmd_sb: DockerSandbox | OSSandbox | WindowsRestrictedSandbox | None = None
     run_root = repo_root
     if worktree or sandbox_mode == "worktree":
         wt_sandbox = WorktreeSandbox(repo_root)
@@ -694,7 +707,9 @@ def tui(
         False, "--worktree", help="Start with isolated git worktree sandbox enabled."
     ),
     sandbox: str = typer.Option(
-        "host", "--sandbox", help="Execution backend: host|worktree|docker|os."
+        "host",
+        "--sandbox",
+        help="Execution backend: host|worktree|docker|os|win-restricted.",
     ),
     approve_ask: bool = typer.Option(
         False, "--approve-ask", help="Allow ASK commands in auto mode."
@@ -784,7 +799,9 @@ def plan(
 def resume(
     session_id: str = typer.Argument(..., help="Session ID to resume."),
     repo: Path = typer.Option(Path("."), "--repo", help="Repository containing .forge state."),
-    sandbox: str = typer.Option("host", "--sandbox", help="Execution backend: host|docker|os."),
+    sandbox: str = typer.Option(
+        "host", "--sandbox", help="Execution backend: host|docker|os|win-restricted."
+    ),
 ) -> None:
     """Resume an interrupted or checkpointed Forge session."""
     try:
@@ -1074,7 +1091,9 @@ def exec_cmd(
     max_repairs: int | None = typer.Option(None, "--max-repairs", help="Maximum repair attempts."),
     model: str | None = typer.Option(None, "--model", help="Override DEFAULT_MODEL."),
     sandbox: str = typer.Option(
-        "host", "--sandbox", help="Execution backend: host|worktree|docker|os."
+        "host",
+        "--sandbox",
+        help="Execution backend: host|worktree|docker|os|win-restricted.",
     ),
     worktree: bool = typer.Option(False, "--worktree", help="Isolate run in a git worktree."),
     approve_ask: bool = typer.Option(
