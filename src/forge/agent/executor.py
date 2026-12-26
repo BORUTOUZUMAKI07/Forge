@@ -175,7 +175,7 @@ class ActionExecutor:
             return [("edit", t) for t in targets] or [("edit", "*")]
         if tool_name == "run_command":
             return [("shell", str(args.get("cmd", "")))]
-        if tool_name == "web_fetch":
+        if tool_name in {"web_fetch", "browser_check"}:
             return [("webfetch", str(args.get("url", "")))]
         if tool_name == "web_search":
             return [("websearch", str(args.get("query", "")))]

@@ -1,0 +1,19 @@
+{
+  "name": "forge-coding-agent",
+  "displayName": "Forge — Local-First Coding Agent",
+  "description": "Local-first, verifiable coding agent inside VS Code wrapping `forge exec --json`, Walkthroughs, and `forge web`.",
+  "version": "0.1.0",
+  "publisher": "forge-local",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["AI", "Programming Languages", "Other"],
+  "activationEvents": [],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "forge.runTask", "title": "Forge: Run Task (Verified Edit)" },
+      { "command": "forge.planTask", "title": "Forge: Plan Task (Read-Only)" },
+      { "command": "forge.reviewDiff", "title": "Forge: Review Git Diff" },
+      { "command": "forge.openWebIde", "title": "Forge: Open Local Web IDE" }
+    ]
+  }
+}

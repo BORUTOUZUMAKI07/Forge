@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import queue
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from forge.agent.repair import generate_repair
 from forge.agent.rollback import RollbackManager
 from forge.agent.state_machine import StateMachine
 from forge.agent.verdict import build_final_verdict
+from forge.agent.walkthrough import write_walkthrough
 from forge.config import ForgeConfig, resolve_forge_dir
 from forge.context.assembler import ContextAssembler, ContextBundle
 from forge.context.compaction import ConversationState, compact_history
@@ -81,6 +83,7 @@ class AgentCallbacks:
     on_model: Callable[[ModelResponse], None] = field(default=lambda r: None)
     on_token: Callable[[str], None] = field(default=lambda d: None)
     on_info: Callable[[str], None] = field(default=lambda m: None)
+    on_approve_plan: Callable[[list[str], str], tuple[bool, list[str] | None]] | None = None
 
 
 class AgentRunner:
@@ -101,6 +104,7 @@ class AgentRunner:
         in_subagent: bool = False,
         cooldown: ProviderCooldown | None = None,
         cancel_event: threading.Event | None = None,
+        steer_queue: queue.Queue[str] | None = None,
     ) -> None:
         self.config = config
         self.repo_root = repo_root.resolve()
@@ -132,11 +136,29 @@ class AgentRunner:
         self._lsp_manager: Any = None
         self._cooldown = cooldown
         self._cancel_event = cancel_event
+        self._steer_queue: queue.Queue[str] = (
+            steer_queue if steer_queue is not None else queue.Queue()
+        )
         self.assembler = ContextAssembler(
             max_context_chars=config.max_context_chars,
             max_prompt_tokens=config.max_prompt_tokens,
             forge_dir=config.forge_dir,
         )
+
+    def steer(self, instruction: str) -> None:
+        """Queue a live mid-turn steering instruction to inject before the next model turn."""
+        cleaned = redact_text(instruction.strip())
+        if cleaned:
+            self._steer_queue.put(cleaned)
+
+    def _drain_steering(self) -> list[str]:
+        items: list[str] = []
+        while True:
+            try:
+                items.append(self._steer_queue.get_nowait())
+            except queue.Empty:
+                break
+        return items
 
     def close(self) -> None:
         if self._lsp_manager is not None:
@@ -525,6 +547,8 @@ class AgentRunner:
 
         cost_known = False
         provider_unavailable = False
+        plan_summary_text = ""
+        steering_notes: list[str] = []
         context_bundle: ContextBundle | None = None
         last_verification: VerificationResult | None = None
         final_status = VerdictStatus.UNVERIFIED
@@ -693,6 +717,26 @@ class AgentRunner:
                     reason=verdict.reason,
                     diff_summary=diff_summary[:2000],
                 )
+            try:
+                wt_path = write_walkthrough(
+                    self.forge_dir,
+                    task=task,
+                    plan=plan,
+                    plan_summary=plan_summary_text,
+                    verdict=verdict,
+                    verification=last_verification,
+                    commands_run=commands_run,
+                    notes=steering_notes,
+                )
+                self.store.save_artifact(
+                    session_id=session_id,
+                    kind="walkthrough",
+                    content={"path": str(wt_path)},
+                )
+            except Exception as wt_exc:
+                self.callbacks.on_info(
+                    f"Warning: failed to write walkthrough: {redact_text(str(wt_exc))}"
+                )
             return verdict
 
         re_raise_exc: BaseException | None = None
@@ -824,6 +868,7 @@ class AgentRunner:
                         kind="plan",
                         content={"summary": plan_action.summary, "plan": plan},
                     )
+                    plan_summary_text = plan_action.summary
                     self.callbacks.on_plan(plan, plan_action.summary)
                     history_entries.append(f"PLAN: {plan_action.summary}")
 
@@ -833,6 +878,28 @@ class AgentRunner:
                             "Plan-only mode completed; no edits or verification executed."
                         )
                         transition(AgentState.DONE, "plan-only complete")
+                    elif self.callbacks.on_approve_plan is not None:
+                        approved, edited_plan = self.callbacks.on_approve_plan(
+                            list(plan), plan_action.summary
+                        )
+                        if not approved:
+                            final_status = VerdictStatus.CANCELLED
+                            final_reason = "Plan rejected by user before editing."
+                            transition(AgentState.CANCELLED, final_reason)
+                        else:
+                            if edited_plan is not None and any(s.strip() for s in edited_plan):
+                                plan = [s.strip() for s in edited_plan if s.strip()]
+                                self.store.save_artifact(
+                                    session_id=session_id,
+                                    kind="plan",
+                                    content={
+                                        "summary": plan_summary_text,
+                                        "plan": plan,
+                                        "edited": True,
+                                    },
+                                )
+                                history_entries.append("USER EDITED PLAN: " + " | ".join(plan[:8]))
+                            transition(AgentState.EDIT, "plan approved")
                     else:
                         transition(AgentState.EDIT, "plan ready")
 
@@ -958,6 +1025,19 @@ class AgentRunner:
                             )
                     parse_retries = 0
                     for _ in range(5):
+                        live_notes = self._drain_steering()
+                        if live_notes:
+                            for note in live_notes:
+                                steering_notes.append(note)
+                                history_entries.append(f"LIVE STEERING: {note}")
+                                self.callbacks.on_info(f"Steering applied: {note}")
+                                native_messages.append(
+                                    Message(
+                                        role="user",
+                                        content=f"[USER LIVE STEERING]: {note}",
+                                    )
+                                )
+                            compacted = make_compacted()
                         messages = (
                             native_messages
                             if use_native

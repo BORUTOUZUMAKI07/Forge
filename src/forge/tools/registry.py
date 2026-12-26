@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from forge.tools.base import Tool, ToolContext
+from forge.tools.browser_check import BrowserCheckTool
 from forge.tools.extra import AskUserTool, GlobFilesTool, TodoTool
 from forge.tools.fs import ListFilesTool, ReadFileTool, WriteFileTool
 from forge.tools.git_tools import GetRepoMapTool, GitDiffTool, GitRestoreTool, GitStatusTool
@@ -42,7 +43,7 @@ class ToolRegistry:
     def specs(self, *, include_web: bool = False) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for name in sorted(self._tools):
-            if not include_web and name in {"web_search", "web_fetch"}:
+            if not include_web and name in {"web_search", "web_fetch", "browser_check"}:
                 continue
             out.append(self._tools[name].spec())
         return out
@@ -95,4 +96,5 @@ def build_default_registry(*, include_web: bool = True) -> ToolRegistry:
     if include_web:
         registry.register(WebSearchTool())
         registry.register(WebFetchTool())
+        registry.register(BrowserCheckTool())
     return registry

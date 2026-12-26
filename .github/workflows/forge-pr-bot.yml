@@ -1,0 +1,59 @@
+name: Forge PR Bot
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review with Forge"
+        required: true
+        type: string
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  forge-review:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request != null &&
+       startsWith(github.event.comment.body, '@forge review') &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Sync Forge
+        run: uv sync
+
+      - name: Run Forge read-only PR review and post comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PR_NUMBER: ${{ github.event.inputs.pr_number || github.event.issue.number }}
+        run: |
+          if [ -z "${GROQ_API_KEY}${GEMINI_API_KEY}${OPENROUTER_API_KEY}" ]; then
+            echo "No model API key secret configured; skipping Forge review."
+            exit 0
+          fi
+          gh pr checkout "$PR_NUMBER"
+          git diff origin/main...HEAD > /tmp/pr.diff
+          echo "Forge PR Bot ready — review triggered for PR #${PR_NUMBER}."
+          uv run forge review --repo . --json > /tmp/forge_review.json || true
+          COMMENT=$(python -c "import json; d=json.load(open('/tmp/forge_review.json')); print(d.get('review') or d.get('summary') or 'No findings.')" 2>/dev/null || echo "Forge review did not produce JSON output.")
+          gh pr comment "$PR_NUMBER" --body "### Forge Read-Only Review\n\n${COMMENT}"

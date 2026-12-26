@@ -20,6 +20,8 @@ dependencies = [
 
 [project.optional-dependencies]
 tui = ["textual>=0.80.0"]
+desktop = ["pywebview>=5.0"]
+browser = ["playwright>=1.45.0"]
 tokenizer = ["tiktoken>=0.7.0"]
 dev = [
     "pytest>=8.2.0",

@@ -520,6 +520,11 @@ def run(
         "--continue-session",
         help="Seed this run with context, history, and touched files from a prior session ID.",
     ),
+    approve_plan: bool = typer.Option(
+        False,
+        "--approve-plan",
+        help="Pause after PLAN and ask for interactive approval before editing.",
+    ),
 ) -> None:
     """Run the full Forge agent loop on a task inside a local repository."""
     repo_root = repo.resolve()
@@ -561,7 +566,7 @@ def run(
         except ForgeError as exc:
             console.print(f"[bold red]Worktree error:[/bold red] {redact_text(str(exc))}")
             raise typer.Exit(code=5) from exc
-    if sandbox_mode in {"docker", "os"}:
+    if sandbox_mode in {"docker", "os", "win-restricted"}:
         try:
             cmd_sb = _resolve_command_sandbox(
                 sandbox_mode, run_root, allow_network=config.allow_network_commands
@@ -583,6 +588,23 @@ def run(
             max_tokens=config.max_tokens_per_run,
         )
         callbacks = dash.callbacks()
+    if approve_plan:
+
+        def _cli_approve_plan(steps: list[str], summary: str) -> tuple[bool, list[str] | None]:
+            console.print(
+                Panel(
+                    Text(
+                        (f"{summary}\n\n" if summary else "")
+                        + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
+                    ),
+                    title="Approve Plan Before Editing",
+                    border_style="yellow",
+                )
+            )
+            ok = typer.confirm("Proceed with this plan?", default=True)
+            return ok, None
+
+        callbacks.on_approve_plan = _cli_approve_plan
 
     mcp_client: MCPStdioClient | None = None
     mcp_manager: MCPManager | None = None
@@ -1851,6 +1873,110 @@ def review(
             border_style="cyan",
         )
     )
+
+
+@app.command()
+def web(
+    repo: Path = typer.Option(Path("."), "--repo", help="Target local repository path."),
+    port: int = typer.Option(0, "--port", help="Loopback port on 127.0.0.1 (0 = auto)."),
+    no_open: bool = typer.Option(False, "--no-open", help="Do not auto-open browser window."),
+) -> None:
+    """Launch the secure, local-only Forge Web IDE Workbench on 127.0.0.1."""
+    from forge.web.server import start_web_server
+
+    repo_root = repo.resolve()
+    if not repo_root.is_dir():
+        console.print(f"[bold red]Repo directory not found:[/bold red] {escape(str(repo_root))}")
+        raise typer.Exit(code=5)
+    start_web_server(repo_root, port=port, open_browser=not no_open)
+
+
+@app.command()
+def desktop(
+    repo: Path = typer.Option(Path("."), "--repo", help="Target local repository path."),
+    port: int = typer.Option(0, "--port", help="Loopback port on 127.0.0.1 (0 = auto)."),
+) -> None:
+    """Launch Forge IDE in a native desktop window (optional pywebview) or default browser."""
+    from forge.web.desktop import launch_desktop_app
+
+    repo_root = repo.resolve()
+    if not repo_root.is_dir():
+        console.print(f"[bold red]Repo directory not found:[/bold red] {escape(str(repo_root))}")
+        raise typer.Exit(code=5)
+    backend = launch_desktop_app(repo_root, port=port)
+    console.print(f"[dim]Closed Forge Desktop ({backend}).[/dim]")
+
+
+@app.command()
+def walkthrough(
+    session_id: str = typer.Argument(..., help="Session ID whose Walkthrough report to display."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Repository containing .forge state."),
+) -> None:
+    """Display the auto-generated Markdown Walkthrough artifact for a session."""
+    from forge.agent.walkthrough import load_walkthrough
+
+    try:
+        validate_session_id(session_id)
+    except ConfigError as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
+        raise typer.Exit(code=5) from exc
+    repo_root = repo.resolve()
+    config = _load_or_exit(repo_root=repo_root)
+    md = load_walkthrough(resolve_forge_dir(repo_root, config), session_id)
+    if md is None:
+        console.print(f"[yellow]No walkthrough artifact found for {escape(session_id)}[/yellow]")
+        raise typer.Exit(code=5)
+    console.print(
+        Panel(
+            Text(redact_text(md)), title=f"Walkthrough: {escape(session_id)}", border_style="cyan"
+        )
+    )
+
+
+@app.command()
+def parallel(
+    tasks: list[str] = typer.Argument(..., help="Two or more tasks to run in isolated worktrees."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Target local git repository path."),
+    max_workers: int = typer.Option(3, "--max-workers", min=1, max=5, help="Concurrent worktrees."),
+    verify: str | None = typer.Option(None, "--verify", help="Shared explicit verify command."),
+    apply_on_pass: bool = typer.Option(
+        False, "--apply-on-pass", help="Apply VERIFIED_PASS diffs back to the main repo."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Run multiple tasks concurrently in isolated temporary git worktrees."""
+    from forge.agent.parallel import ParallelTaskSpec, run_parallel_tasks
+
+    repo_root = repo.resolve()
+    config = _load_or_exit(repo_root=repo_root)
+    specs = [
+        ParallelTaskSpec(
+            id=f"task_{i}",
+            task=t,
+            verify_command=verify or "",
+            apply_on_pass=apply_on_pass,
+        )
+        for i, t in enumerate(tasks, 1)
+    ]
+    results = run_parallel_tasks(repo_root, specs, config=config, max_workers=max_workers)
+    if as_json:
+        typer.echo(json.dumps({"results": [r.model_dump() for r in results]}, indent=2))
+        return
+    table = Table(title=f"Parallel Worktree Runs ({len(results)})", show_header=True)
+    table.add_column("ID", style="cyan")
+    table.add_column("Status")
+    table.add_column("Time")
+    table.add_column("Tokens")
+    table.add_column("Task / Reason")
+    for r in results:
+        table.add_row(
+            escape(r.id),
+            escape(r.status),
+            f"{r.wall_time_seconds:.2f}s",
+            str(r.total_tokens),
+            escape(redact_text((r.task + (" — " + r.reason if r.reason else ""))[:120])),
+        )
+    console.print(table)
 
 
 if __name__ == "__main__":
