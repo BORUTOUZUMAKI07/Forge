@@ -7,16 +7,15 @@ Local-first, free-first, verifiable terminal coding agent built with an explicit
 ## What Forge Is / Is Not
 
 **Forge is:**
-- A single-user, local CLI coding agent that runs inside a local git repository.
+- A single-user, local CLI coding agent and local loopback Web/Desktop IDE workbench (`forge web` / `forge desktop`) that runs inside a local git repository.
 - Free-first and local-first: zero hosted databases, queues, vector stores, or telemetry SaaS.
 - Orchestrated by an explicit, checkpointed Python state machine (no LangGraph).
 - Patch-first, bounded by hard step/repair/wall-time/token/cost limits, and audited locally under `.forge/`.
 - Honest about verification: `DONE` / `VERIFIED_PASS` means deterministic checks ran and passed. If checks did not run, the verdict is `UNVERIFIED`.
 
 **Forge is not:**
-- A hosted chat platform or web UI.
-- A multi-user SaaS product with accounts/auth.
-- A full replacement for Claude Code or Codex (output quality depends heavily on the underlying model).
+- A hosted multi-user SaaS platform or cloud execution queue.
+- A replacement for frontier backing models (output quality still depends on the LLM you configure).
 
 ## Architecture
 
@@ -47,8 +46,17 @@ any non-terminal -> CANCELLED (Ctrl-C, resumable via checkpoint)
 Requires Python 3.12+ and `git`. Optional: `rg` (ripgrep, faster search; pure-Python fallback included) and `ollama` (local models).
 
 ```bash
-# Install dependencies with uv
+# Core install with dev tooling
 uv sync --extra dev
+
+# Optional compiled / native extras (install any combination or `[all]`):
+#   [ast]      offline tree-sitter ASTs (10 languages: JS/TS/Go/Rust/Java/C/C++/Ruby/PHP/C#)
+#   [fast]     NumPy cached BLAS cosine scoring for local semantic search
+#   [pty]      pywinpty ConPTY backend on Windows (Unix uses stdlib pty)
+#   [desktop]  pywebview native desktop window for `forge desktop`
+#   [browser]  Playwright headless Chromium `browser_check` visual tool
+#   [tui]      full-screen Textual TUI (`forge tui --fullscreen`)
+uv sync --extra dev --extra all
 
 # Copy env template (keys only, never commit .env)
 cp .env.example .env
@@ -93,6 +101,16 @@ forge eval --suite tasks/ --limit 10 --provider-error-retries 2
 # Interactive Rich UI (zero extra deps) or full-screen Textual UI (requires textual)
 forge tui --repo .
 forge tui --repo . --fullscreen
+
+# Local loopback Web IDE Workbench & native desktop window (127.0.0.1, token-authenticated)
+forge web --repo .
+forge desktop --repo .
+
+# Run multiple tasks concurrently in isolated temporary git worktrees
+forge parallel "Add unit tests for parser" "Tighten type hints in utils" --repo .
+
+# View auto-generated Markdown Walkthrough report
+forge walkthrough <SESSION_ID> --repo .
 
 # Non-interactive CI/script execution with JSONL events
 forge exec "Fix failing test" --repo . --mode auto --json
@@ -168,6 +186,29 @@ forge clean --repo .
 - `forge eval --suite tasks/` executes YAML tasks in isolated temporary git repositories and reports measured metrics only. Use `--offline` for deterministic CI replay (`mode: offline_scripted`, NOT a live LLM benchmark). If a provider does not report cost, cost is labeled `not measured`.
 - Latest measured live 20-task snapshot (`5f232f6`, `forge eval --suite tasks/ --json` under fresh daily quotas): **19/20 matched** (`pass_rate: 0.95`, `provider_unavailable: 0`, `provider_retries: 0`, avg wall time `22.195s`, avg repairs `0.0`, avg tokens `17688.0`, avg cost USD `0.0` where reported / `not measured` when omitted). On `ec5d3b1`, the single prior failure (`pkg_mypy_clean`) passed live (**1/1 `VERIFIED_PASS`**, `11.403s`, `14954` tokens, `0` retries); a fresh contiguous 20-task snapshot on fresh daily quota has not yet been re-measured (the same-day re-run hit daily free-tier `quota` caps cleanly and completed in `3m07s` with `2/20` matched, `18` `provider_unavailable`). The 20-task Python suite (`tasks/*.yaml`) spans `toy_repo_fail`, `toy_repo_pass`, `real_mini_pkg`, `no_tests_repo`, and `real_service_pkg` (16 `VERIFIED_PASS`, 2 `UNVERIFIED`, 2 `BUDGET_HIT`). Live results depend on external provider availability/quotas; CI runs mocked tests and `forge eval --suite tasks/ --offline`.
 
+## Local Web IDE Workbench (`forge web`)
+
+Token-authenticated, loopback-only (`127.0.0.1`) IDE served with zero runtime CDN calls (all vendor bundles ship inside the wheel):
+
+- **Offline CodeMirror 6 editor:** multi-cursor editing, folding gutter, bracket matching, `Ctrl+F` search, inline LSP/AST lint markers, Dark/Light theme sync, and fallback textarea overlay.
+- **Local IDE intelligence (`CodeIndex` + AST/tree-sitter):** `F12` / `Ctrl+Click` Go-to-Definition, `Shift+F12` Find All References strip, `F2` preview-first Rename Symbol (approval-gated, preserves BOM/CRLF, skips `.env`/protected paths), and opt-in **`AI Tab`** ghost-text completion (`Tab` accept / `Esc` dismiss).
+- **Offline `xterm.js` VT100 PTY terminal:** `Policy | PTY` segmented toggle (`Policy` default), real ANSI colors, direct interactive typing, auto-fit resize, and `Ctrl+C`/`Stop` controls (`pywinpty` ConPTY on Windows, stdlib `pty` on Unix).
+- **Diff, Git & Agent panels:** unified/split per-hunk Accept/Reject diffs (including untracked files), Source Control with approval-gated Push/PR, live streaming agent timeline, Plan approval gate, Walkthrough viewer, trace Logs viewer, Parallel Worktrees launcher, Settings → Providers (`PROVIDER_ORDER`, `DEFAULT_MODEL`, `FAST_MODEL`, live Ollama reachability), and responsive layouts verified at `1440×900`, `1024×768`, `768×1024`, and `390×844`.
+
+## Performance & Scale Benchmarks
+
+Measured locally with `scripts/bench_scale_10k.py` on a 10,000-file multi-language synthetic monorepo (Python + TypeScript + Go + JavaScript + Markdown):
+
+| Metric | Measured Result |
+| --- | --- |
+| `list_repo_tree(max=2000)` | `464.89ms` |
+| `CodeIndex` cold sync (10,000 files, tree-sitter + Python AST + FTS5) | `17.62s` (`14.8 MB` DB) |
+| `CodeIndex` warm re-sync (10,000 skipped) | `4.71s` |
+| `find_definition()` / `find_references()` / FTS5 `semantic_search()` | `5.63ms` / `5.06ms` / `7.34ms` |
+| `LocalEmbeddingStore` cold index (8,000 files) / warm re-sync | `11.90s` (`25.99 MB` DB) / `3.21s` |
+| `LocalEmbeddingStore.search()` (inverted top-400 pre-filter) | `68.91ms` |
+| Cached NumPy BLAS cosine scoring (5,000 × 192 vectors) | `3.81ms` vs `60.25ms` pure Python (**15.8× faster**) |
+
 ## Local Storage
 
 All runtime state stays in `.forge/` inside the target repo:
@@ -183,9 +224,9 @@ See [docs/architecture.md](docs/architecture.md), [docs/security.md](docs/securi
 - **Backing model limits:** Final multi-file refactor quality and latency depend directly on the configured LLM (free-tier models vary and enforce RPM/TPM/daily quotas).
 - **Windows OS sandbox:** Windows has no unprivileged kernel equivalent to Linux `bwrap` or macOS `sandbox-exec`. `--sandbox os` fails closed (exit `5`) on native Windows; use `--sandbox docker`, `--sandbox worktree`, or WSL2 Ubuntu `bwrap` for untrusted repos.
 - **Compound shell commands:** Redirections, pipes, subshells, and shell builtins still run through policy-gated `shell=True`.
-- **Non-Python AST depth:** Pure-Python polyglot indexing is lexical/scope-tracked rather than a full compiler AST; external LSP servers fill in full semantics when installed on `PATH`.
+- **Non-Python AST depth:** With the optional `[ast]` extra, Forge uses offline compiled **tree-sitter** CST/AST grammars across 10 languages (JS/JSX, TS/TSX, Go, Rust, Java, C, C++, Ruby, PHP, C#), falling back automatically to lexical indexing when omitted. External LSP servers fill in full type-checked semantics when installed on `PATH`.
 - **Patch format:** Patch application requires valid standard unified diff hunks matching current file context.
-- **Product category (by design):** Single-user, local-first CLI/TUI agent — no web/desktop/mobile app, no IDE fork/inline ghost-text, no multi-user auth, and no hosted cloud sandbox/queue.
+- **Product category (by design):** Single-user, local-first CLI/TUI + loopback Web/Desktop IDE workbench — no multi-user auth, no mobile app, and no hosted cloud sandbox/queue.
 
 ## Troubleshooting
 

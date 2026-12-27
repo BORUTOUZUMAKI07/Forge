@@ -186,7 +186,10 @@
       <div id="view-walkthrough" class="view-pane">
         <div class="crumbs-bar">
           <span id="wt-title" class="crumbs"><span class="cur">Walkthrough</span></span>
-          <button id="btn-copy-wt" class="btn sm ghost"><span data-icon="copy" data-size="11"></span>Copy</button>
+          <div class="row" style="gap:2px">
+            <button id="btn-wt-logs" class="btn sm ghost" title="View redacted JSONL trace logs">Logs</button>
+            <button id="btn-copy-wt" class="btn sm ghost"><span data-icon="copy" data-size="11"></span>Copy</button>
+          </div>
         </div>
         <div class="md-scroll"><div id="walkthrough-view" class="md-body"></div></div>
       </div>
@@ -470,6 +473,7 @@
   <script src="/static/markdown.js"></script>
   <script src="/static/diff_view.js"></script>
   <script src="/static/terminal_ui.js"></script>
+  <script src="/static/ide_features.js"></script>
   <script src="/static/vendor/cm6.js"></script>
   <script src="/static/vendor/xterm.js"></script>
   <script src="/static/app.js"></script>

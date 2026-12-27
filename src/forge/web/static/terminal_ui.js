@@ -98,10 +98,23 @@
       else $("term-output").textContent += "\n[PTY stopped]\n";
       setTermMode("policy");
     };
+    const refreshPtyStatus = async () => {
+      const { ok, data } = await api("/api/pty/status");
+      if (!ok) return;
+      const btn = $("term-mode-pty");
+      btn.title = data.available
+        ? data.running
+          ? "Interactive PTY (running)"
+          : "Interactive PTY (available)"
+        : "Interactive PTY unavailable on this host";
+      btn.classList.toggle("on", Boolean(data.running));
+    };
+
     $("btn-terminal").onclick = () => {
       const hidden = $("terminal-drawer").classList.toggle("hidden");
       $("btn-terminal").classList.toggle("active", !hidden);
       if (!hidden) {
+        refreshPtyStatus();
         if (termMode === "pty" && xtermInst) {
           fitAndResizePTY();
           xtermInst.focus();

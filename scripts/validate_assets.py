@@ -83,6 +83,7 @@ def validate_web_ide_vendor(root: Path = ROOT) -> None:
         static_dir / "app.js",
         static_dir / "diff_view.js",
         static_dir / "terminal_ui.js",
+        static_dir / "ide_features.js",
         vendor_dir / "cm6.js",
         vendor_dir / "xterm.js",
     ):

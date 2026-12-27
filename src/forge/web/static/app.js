@@ -9,17 +9,14 @@
   });
 
   // Theme (persisted)
-  let cmEditor = null;
+  let ideCtrl = null;
   let terminalCtrl = null;
-  let aiTabEnabled = false;
-  let aiCompleteTimer = null;
-  let aiCompleteSeq = 0;
-  let renameTargetSym = "";
+  let activeWalkthroughSessionId = "";
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("forge_theme", theme);
     $("theme-ico").innerHTML = Icons.svg(theme === "dark" ? "sun" : "moon", 14);
-    if (cmEditor) cmEditor.setTheme(theme);
+    if (ideCtrl) ideCtrl.setTheme(theme);
     if (terminalCtrl) terminalCtrl.setTheme(theme);
   }
   applyTheme(localStorage.getItem("forge_theme") || "dark");
@@ -200,6 +197,14 @@
     document.querySelectorAll(".view-pane").forEach((p) => p.classList.toggle("active", p.id === `view-${kind}`));
   }
 
+  async function refreshParallelStatus() {
+    const { ok, data } = await api("/api/parallel/status");
+    if (!ok) return;
+    if ((data.results || []).length) {
+      renderParallelResults(data.results);
+    }
+  }
+
   function activateTab(id) {
     activeTabId = id;
     const tab = openTabs.find((t) => t.id === id);
@@ -223,6 +228,7 @@
       $("sb-file-info").textContent = "";
       if (tab.kind === "diff") refreshDiff();
       if (tab.kind === "rules") refreshRules();
+      if (tab.kind === "parallel") refreshParallelStatus();
     }
     renderTabs();
     renderTree($("file-filter").value);
@@ -262,9 +268,9 @@
       .join("");
     $("sb-file-info").textContent = `${cached.lang} · ${lines.length} lines`;
     $("code-editor").value = cached.content;
-    if (window.ForgeCM6) {
-      ensureCM6(cached.content, cached.lang);
-      cmEditor.setDiagnostics([]);
+    if (window.ForgeCM6 && ideCtrl) {
+      ideCtrl.ensureCM6(cached.content, cached.lang);
+      ideCtrl.clearDiagnostics();
     } else {
       syncEditOverlay(true);
     }
@@ -275,102 +281,11 @@
     await openFile(rel);
     editMode = true;
     syncEditModeUI();
-    if (cmEditor) cmEditor.jumpToLine(lineNo, col);
-  }
-
-  async function jumpToDefinition(sym) {
-    const cur = getActiveFilePath();
-    const { ok, data } = await api(
-      `/api/ide/definition?name=${encodeURIComponent(sym)}&path=${encodeURIComponent(cur)}`
-    );
-    if (!ok || !data.definitions || !data.definitions.length) {
-      return toast(`No definition found for ${sym}`);
-    }
-    const target = data.definitions[0];
-    await jumpToFileLine(target.path, target.line, 0);
-    toast(`${sym} → ${target.path}:${target.line}`);
-  }
-
-  async function showReferences(sym) {
-    const strip = $("diag-strip");
-    const { ok, data } = await api(`/api/ide/references?name=${encodeURIComponent(sym)}`);
-    const refs = ok ? (data.references || []) : [];
-    strip.classList.remove("hidden");
-    if (!refs.length) {
-      strip.innerHTML = `<div class="diag-row"><span class="diag-tag">REF</span><span>No references found for ${Render.esc(sym)}</span></div>`;
-      return;
-    }
-    strip.innerHTML = refs
-      .slice(0, 40)
-      .map(
-        (r) =>
-          `<div class="diag-row ref-row" data-ref-path="${Render.esc(r.path)}" data-ref-line="${Number(r.line || 1)}" data-ref-col="${Number(r.col || 0)}">` +
-          `<span class="diag-tag" style="color:${r.kind === "def" ? "var(--ok)" : "var(--accent)"}">${Render.esc((r.kind || "ref").toUpperCase())}</span>` +
-          `<span>${Render.esc(r.path)}:${Number(r.line || 1)}</span>` +
-          `</div>`
-      )
-      .join("");
-    strip.querySelectorAll(".ref-row").forEach((row) => {
-      row.onclick = () =>
-        jumpToFileLine(row.dataset.refPath, Number(row.dataset.refLine || 1), Number(row.dataset.refCol || 0));
-    });
-  }
-
-  function openRenameModal(sym) {
-    renameTargetSym = sym;
-    $("rename-old-label").textContent = sym;
-    $("rename-new-input").value = sym;
-    $("rename-preview").textContent = "Enter a new name and click Preview.";
-    $("btn-rename-apply").disabled = true;
-    $("rename-modal").classList.remove("hidden");
-    $("rename-new-input").focus();
-    $("rename-new-input").select();
-  }
-
-  function ensureCM6(content, lang) {
-    if (!window.ForgeCM6) return null;
-    if (!cmEditor) {
-      cmEditor = window.ForgeCM6.createEditor($("cm6-host"), {
-        doc: content,
-        lang,
-        theme: document.documentElement.getAttribute("data-theme") || "dark",
-        onChange: () => {
-          const rel = getActiveFilePath();
-          if (!rel) return;
-          dirtyFiles.add(rel);
-          syncEditModeUI();
-          renderTabs();
-        },
-        onSave: () => saveActiveFile(),
-        onDefinition: (sym) => jumpToDefinition(sym),
-        onReferences: (sym) => showReferences(sym),
-        onRename: (sym) => openRenameModal(sym),
-        onCompleteRequest: ({ prefix, suffix, pos }) => {
-          if (!aiTabEnabled) return;
-          clearTimeout(aiCompleteTimer);
-          const seq = ++aiCompleteSeq;
-          const rel = getActiveFilePath();
-          if (!rel) return;
-          aiCompleteTimer = setTimeout(async () => {
-            const { ok, data } = await api("/api/ide/complete", {
-              method: "POST",
-              body: JSON.stringify({ path: rel, prefix, suffix }),
-            });
-            if (seq === aiCompleteSeq && ok && data.completion && cmEditor) {
-              cmEditor.setGhostText(data.completion, pos);
-            }
-          }, 650);
-        },
-      });
-    } else {
-      cmEditor.setLang(lang);
-      cmEditor.setValue(content);
-    }
-    return cmEditor;
+    if (ideCtrl) ideCtrl.jumpToLine(lineNo, col);
   }
 
   function getEditorValue() {
-    return cmEditor ? cmEditor.getValue() : $("code-editor").value;
+    return ideCtrl ? ideCtrl.getValue() : $("code-editor").value;
   }
 
   function syncEditOverlay(immediate = false) {
@@ -435,30 +350,7 @@
     refreshGit();
     refreshDiff();
     toast(`Saved ${rel}`);
-    runDiagnostics(rel, true);
-  }
-
-  async function runDiagnostics(rel, quietOk = false) {
-    const strip = $("diag-strip");
-    if (!rel) return;
-    const { ok, data } = await api(`/api/diagnostics?path=${encodeURIComponent(rel)}`);
-    if (!ok) {
-      strip.classList.remove("hidden");
-      strip.innerHTML = `<div class="diag-row sev-1"><span class="diag-tag">ERR</span><span>${Render.esc(data.error || "Diagnostics failed")}</span></div>`;
-      return;
-    }
-    const items = data.diagnostics || [];
-    if (cmEditor) cmEditor.setDiagnostics(items);
-    if (!items.length) {
-      if (quietOk) { strip.classList.add("hidden"); return; }
-      strip.classList.remove("hidden");
-      strip.innerHTML = `<div class="diag-row"><span class="diag-tag" style="color:var(--ok)">OK</span><span>0 issues (${Render.esc(data.engine || "lsp")}${data.server ? " · " + Render.esc(data.server) : ""})</span></div>`;
-      return;
-    }
-    strip.classList.remove("hidden");
-    strip.innerHTML = items.slice(0, 20).map((d) =>
-      `<div class="diag-row sev-${Number(d.severity || 1)}"><span class="diag-tag">L${Number(d.line || 1)}</span><span>${Render.esc(d.message)}</span><span class="faint">${Render.esc(d.source || "")}</span></div>`
-    ).join("");
+    if (ideCtrl) ideCtrl.runDiagnostics(rel, true);
   }
 
   async function openFile(rel) {
@@ -693,10 +585,25 @@
   renderWalkthrough("", "Walkthrough");
 
   async function loadWalkthrough(sid) {
+    activeWalkthroughSessionId = sid;
     const { ok, data } = await api(`/api/walkthrough?session_id=${encodeURIComponent(sid)}`);
     renderWalkthrough(ok ? data.markdown : "", `Walkthrough · ${sid}`);
     openSpecialTab("walkthrough");
   }
+
+  $("btn-wt-logs").onclick = async () => {
+    const sid = activeWalkthroughSessionId || "";
+    if (!sid) return toast("Select a session from History first.");
+    const { ok, data } = await api(`/api/logs?session_id=${encodeURIComponent(sid)}`);
+    if (!ok) return toast(data.error || "Failed to load trace logs.");
+    const events = data.events || [];
+    const lines = events.length
+      ? events.map((ev) => `${String(ev.ts || "").slice(11, 19)} [${ev.event || "ev"}] ${JSON.stringify(ev.data || {})}`).join("\n")
+      : "(no trace events recorded)";
+    $("wt-title").innerHTML = `<span class="cur">${Render.esc(`Logs · ${sid}`)}</span>`;
+    $("walkthrough-view").innerHTML = `<pre class="md-pre">${Render.esc(lines)}</pre>`;
+    openSpecialTab("walkthrough");
+  };
 
   async function refreshRules() {
     const { ok, data } = await api("/api/rules");
@@ -965,65 +872,31 @@
     if (!getActiveFilePath()) return toast("Open a file first.");
     editMode = !editMode;
     syncEditModeUI();
-    if (editMode) {
-      if (cmEditor) cmEditor.focus();
-      else $("code-editor").focus();
-    }
+    if (editMode && ideCtrl) ideCtrl.focus();
   };
   $("btn-save-file").onclick = saveActiveFile;
-  $("btn-check-diags").onclick = () => {
-    const rel = getActiveFilePath();
-    if (!rel) return toast("Open a file first.");
-    runDiagnostics(rel, false);
-  };
-  $("btn-ai-tab").onclick = () => {
-    aiTabEnabled = !aiTabEnabled;
-    $("btn-ai-tab").classList.toggle("on", aiTabEnabled);
-    if (!aiTabEnabled && cmEditor) cmEditor.setGhostText("");
-    toast(aiTabEnabled ? "AI Tab autocomplete enabled (Tab to accept)" : "AI Tab autocomplete paused");
-  };
-  $("btn-close-rename").onclick = () => $("rename-modal").classList.add("hidden");
-  $("rename-modal").onclick = (e) => { if (e.target.id === "rename-modal") $("rename-modal").classList.add("hidden"); };
-  $("btn-rename-preview").onclick = async () => {
-    const nextName = $("rename-new-input").value.trim();
-    const { ok, data } = await api("/api/ide/rename", {
-      method: "POST",
-      body: JSON.stringify({ old_name: renameTargetSym, new_name: nextName, dry_run: true }),
-    });
-    if (!ok) {
-      $("rename-preview").textContent = data.error || "Preview failed.";
-      $("btn-rename-apply").disabled = true;
-      return;
-    }
-    if (!data.total_edits) {
-      $("rename-preview").textContent = "No indexed occurrences found.";
-      $("btn-rename-apply").disabled = true;
-      return;
-    }
-    $("rename-preview").innerHTML =
-      `<div style="color:var(--text);margin-bottom:4px">${data.total_edits} edit(s) across ${data.file_count} file(s):</div>` +
-      (data.files || [])
-        .map((f) => `<div class="mono" style="font-size:11px">${Render.esc(f.path)} (${f.count} · L${f.lines.slice(0, 5).join(",")})</div>`)
-        .join("");
-    $("btn-rename-apply").disabled = false;
-  };
-  $("btn-rename-apply").onclick = async () => {
-    const nextName = $("rename-new-input").value.trim();
-    const { ok, data } = await api("/api/ide/rename", {
-      method: "POST",
-      body: JSON.stringify({ old_name: renameTargetSym, new_name: nextName, dry_run: false, approved: true }),
-    });
-    if (!ok) return toast(data.error || "Rename failed");
-    (data.applied_files || []).forEach((p) => fileCache.delete(p));
-    $("rename-modal").classList.add("hidden");
-    const active = getActiveFilePath();
-    if (active && (data.applied_files || []).includes(active)) {
-      openFile(active);
-    }
-    refreshGit();
-    refreshDiff();
-    toast(`Renamed ${renameTargetSym} → ${nextName} (${data.total_edits} edits)`);
-  };
+  ideCtrl = window.ForgeIDE.initIDEFeatures({
+    $,
+    api,
+    Render,
+    toast,
+    getActiveFilePath,
+    onFileDirty: (rel) => {
+      dirtyFiles.add(rel);
+      syncEditModeUI();
+      renderTabs();
+    },
+    onSaveFile: saveActiveFile,
+    onJumpToFileLine: jumpToFileLine,
+    onRenamed: (appliedFiles, oldName, newName, totalEdits) => {
+      appliedFiles.forEach((p) => fileCache.delete(p));
+      const active = getActiveFilePath();
+      if (active && appliedFiles.includes(active)) openFile(active);
+      refreshGit();
+      refreshDiff();
+      toast(`Renamed ${oldName} → ${newName} (${totalEdits} edits)`);
+    },
+  });
   $("code-editor").addEventListener("input", () => {
     const rel = getActiveFilePath();
     if (!rel) return;
@@ -1329,5 +1202,6 @@
   loadFiles();
   refreshGit();
   refreshDiff();
+  refreshParallelStatus();
   connectSSE();
 })();
