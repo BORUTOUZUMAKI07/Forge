@@ -53,6 +53,7 @@ from forge.web.git_ops import (
     git_stage,
     git_status_summary,
 )
+from forge.web.ide_ops import check_providers_status
 from forge.web.security import (
     COOKIE_NAME,
     extract_token,
@@ -390,6 +391,18 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
             if path == "/api/settings":
                 self._send_json(_read_safe_env_status(repo))
                 return
+            if path == "/api/providers/status":
+                self._send_json(check_providers_status(repo))
+                return
+            if path == "/api/ide/definition":
+                sym = (query.get("name", [""])[0] or "").strip()
+                cur_path = (query.get("path", [""])[0] or "").strip()
+                self._send_json(ws.ide_definition(sym, current_path=cur_path))
+                return
+            if path == "/api/ide/references":
+                sym = (query.get("name", [""])[0] or "").strip()
+                self._send_json(ws.ide_references(sym))
+                return
             if path == "/api/pty/status":
                 self._send_json(ws.pty_status())
                 return
@@ -442,6 +455,7 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"ok": False, "error": reason}, status=HTTPStatus.FORBIDDEN)
                     return
                 _write_preserving_eol_and_bom(resolved, content)
+                ws.invalidate_index()
                 self._send_json(
                     {"ok": True, "path": norm_rel, "bytes": len(content.encode("utf-8"))}
                 )
@@ -563,6 +577,26 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 self._send_json(
                     res, status=HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
                 )
+                return
+            if path == "/api/ide/rename":
+                res = ws.ide_rename(
+                    str(body.get("old_name") or ""),
+                    str(body.get("new_name") or ""),
+                    dry_run=bool(body.get("dry_run", True)),
+                    approved=bool(body.get("approved", False)),
+                )
+                self._send_json(
+                    res, status=HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                )
+                return
+            if path == "/api/ide/complete":
+                rel = str(body.get("path") or "").strip()
+                res = ws.ide_complete(
+                    rel_path=rel,
+                    prefix=str(body.get("prefix") or ""),
+                    suffix=str(body.get("suffix") or ""),
+                )
+                self._send_json(res)
                 return
             if path == "/api/terminal":
                 cmd = str(body.get("command") or "").strip()

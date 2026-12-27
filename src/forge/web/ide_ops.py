@@ -1,0 +1,227 @@
+"""Local IDE intelligence helpers for Forge Web IDE (CodeIndex + optional fast inline completion)."""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from forge.config import load_config
+from forge.context.index import CodeIndex
+from forge.gateway.router import build_gateway
+from forge.safety.path_policy import is_protected_write_path, is_sensitive_read_path
+from forge.safety.redact import redact_text
+from forge.types import Message
+from forge.web.fs_utils import read_safe_env_status, write_preserving_eol_and_bom
+
+_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]{0,100}$")
+_FENCE_RE = re.compile(r"^```[A-Za-z0-9_-]*\s*|\s*```$")
+
+
+def check_providers_status(repo_root: Path) -> dict[str, Any]:
+    """Return safe provider readiness including live local Ollama reachability (never returns secrets)."""
+    status = read_safe_env_status(repo_root)
+    ollama_url = str(status.get("ollama_base_url") or "http://127.0.0.1:11434").rstrip("/")
+    ollama_reachable = False
+    ollama_models: list[str] = []
+    if ollama_url.startswith(("http://127.0.0.1", "http://localhost")):
+        try:
+            with httpx.Client(timeout=0.8, trust_env=False) as client:
+                resp = client.get(f"{ollama_url}/api/tags")
+                if resp.status_code < 400:
+                    data = resp.json()
+                    ollama_reachable = True
+                    raw_models = data.get("models") or []
+                    if isinstance(raw_models, list):
+                        ollama_models = [
+                            str(m.get("name") or "")
+                            for m in raw_models[:12]
+                            if isinstance(m, dict) and m.get("name")
+                        ]
+        except Exception:
+            ollama_reachable = False
+    cfg = load_config(repo_root=repo_root)
+    status["provider_order"] = list(cfg.provider_order)
+    status["ollama_reachable"] = ollama_reachable
+    status["ollama_models"] = ollama_models
+    return status
+
+
+def ide_definition(idx: CodeIndex, name: str, *, current_path: str = "") -> dict[str, Any]:
+    """Find best definition for `name` (preferring same-file symbol, then exact name match)."""
+    sym = name.strip()
+    if not _IDENT_RE.match(sym):
+        return {"ok": False, "error": "Invalid symbol name.", "definitions": []}
+    defs = idx.find_definition(sym, limit=20)
+    if not defs:
+        return {"ok": True, "name": sym, "definitions": []}
+    defs.sort(
+        key=lambda d: (
+            0 if d.get("path") == current_path else 1,
+            0 if d.get("name") == sym else 1,
+            str(d.get("path") or ""),
+            int(d.get("line") or 1),
+        )
+    )
+    return {"ok": True, "name": sym, "definitions": defs}
+
+
+def ide_references(idx: CodeIndex, name: str, *, limit: int = 100) -> dict[str, Any]:
+    """Find indexed references + definitions for `name` across the repository."""
+    sym = name.strip()
+    if not _IDENT_RE.match(sym):
+        return {"ok": False, "error": "Invalid symbol name.", "references": []}
+    defs = idx.find_definition(sym, limit=20)
+    refs = idx.find_references(sym, limit=limit)
+    seen: set[tuple[str, int]] = set()
+    merged: list[dict[str, Any]] = []
+    for d in defs:
+        p = str(d.get("path") or "")
+        ln = int(d.get("line") or 1)
+        if not p or (p, ln) in seen:
+            continue
+        seen.add((p, ln))
+        merged.append(
+            {"path": p, "line": ln, "col": 0, "kind": "def", "label": str(d.get("kind") or "def")}
+        )
+    for r in refs:
+        p = str(r.get("path") or "")
+        ln = int(r.get("line") or 1)
+        if not p or (p, ln) in seen:
+            continue
+        seen.add((p, ln))
+        merged.append(
+            {"path": p, "line": ln, "col": int(r.get("col") or 0), "kind": "ref", "label": "ref"}
+        )
+    return {"ok": True, "name": sym, "references": merged[:limit]}
+
+
+def ide_rename(
+    repo_root: Path,
+    idx: CodeIndex,
+    old_name: str,
+    new_name: str,
+    *,
+    dry_run: bool = True,
+    approved: bool = False,
+) -> dict[str, Any]:
+    """Preview or apply whole-word symbol rename across indexed repo files (preserving BOM/EOL)."""
+    old_sym = old_name.strip()
+    new_sym = new_name.strip()
+    if not _IDENT_RE.match(old_sym) or not _IDENT_RE.match(new_sym):
+        return {"ok": False, "error": "Old and new names must be valid identifiers."}
+    if old_sym == new_sym:
+        return {"ok": False, "error": "New symbol name matches current name."}
+    if not dry_run and not approved:
+        return {"ok": False, "error": "Rename requires explicit approval (approved=True)."}
+
+    line_map: dict[str, set[int]] = defaultdict(set)
+    for d in idx.find_definition(old_sym, limit=50):
+        line_map[str(d["path"])].add(int(d["line"]))
+    for r in idx.find_references(old_sym, limit=200):
+        line_map[str(r["path"])].add(int(r["line"]))
+
+    token_re = re.compile(rf"(?<![A-Za-z0-9_$]){re.escape(old_sym)}(?![A-Za-z0-9_$])")
+    file_plans: list[dict[str, Any]] = []
+    total_edits = 0
+    applied_files: list[str] = []
+
+    for rel, lines_set in sorted(line_map.items()):
+        if is_sensitive_read_path(rel):
+            continue
+        blocked, _ = is_protected_write_path(rel)
+        if blocked:
+            continue
+        fp = (repo_root / rel).resolve()
+        try:
+            fp.relative_to(repo_root.resolve())
+        except ValueError:
+            continue
+        if not fp.is_file():
+            continue
+        raw_text = fp.read_text(encoding="utf-8", errors="replace")
+        file_lines = raw_text.splitlines(keepends=True)
+        changed_lines: list[int] = []
+        file_count = 0
+        for ln_no in sorted(lines_set):
+            if 1 <= ln_no <= len(file_lines):
+                updated, n = token_re.subn(new_sym, file_lines[ln_no - 1])
+                if n > 0:
+                    file_lines[ln_no - 1] = updated
+                    changed_lines.append(ln_no)
+                    file_count += n
+        if file_count > 0:
+            total_edits += file_count
+            file_plans.append({"path": rel, "count": file_count, "lines": changed_lines[:30]})
+            if not dry_run:
+                write_preserving_eol_and_bom(fp, "".join(file_lines))
+                applied_files.append(rel)
+
+    if not dry_run and applied_files:
+        idx.sync()
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "old_name": old_sym,
+        "new_name": new_sym,
+        "file_count": len(file_plans),
+        "total_edits": total_edits,
+        "files": file_plans,
+        "applied_files": applied_files,
+    }
+
+
+def ide_inline_complete(
+    repo_root: Path,
+    *,
+    rel_path: str,
+    prefix: str,
+    suffix: str,
+) -> dict[str, Any]:
+    """Generate a short ghost-text completion via the user's configured fast provider."""
+    cfg = load_config(repo_root=repo_root)
+    gw = build_gateway(cfg)
+    try:
+        if not gw.configured_providers():
+            return {"ok": False, "error": "No LLM provider configured."}
+        safe_prefix = redact_text(prefix[-2400:])
+        safe_suffix = redact_text(suffix[:800])
+        prompt = (
+            f"File: {rel_path}\n"
+            "Complete the code right at <CURSOR>. Output ONLY the raw continuation text "
+            "(no markdown fences, no explanations, at most 4 lines).\n\n"
+            f"{safe_prefix}<CURSOR>{safe_suffix}"
+        )
+        resp = gw.complete(
+            [
+                Message(
+                    role="system",
+                    content="You are an inline code completion engine. Return only the exact code continuation.",
+                ),
+                Message(role="user", content=prompt),
+            ],
+            fast=True,
+            temperature=0.1,
+            max_tokens=120,
+            timeout_seconds=4.0,
+        )
+        text = _FENCE_RE.sub("", resp.text.strip("\r\n"))
+        if text.startswith("```"):
+            lines = text.splitlines()
+            text = "\n".join(lines[1:])
+        lines_out = text.splitlines()[:6]
+        completion = "\n".join(lines_out)[:240]
+        return {
+            "ok": bool(completion),
+            "completion": completion,
+            "provider": resp.provider,
+            "model": resp.model,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": redact_text(str(exc)[:200])}
+    finally:
+        gw.close()

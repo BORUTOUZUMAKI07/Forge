@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from forge.agent.loop import AgentCallbacks, AgentRunner
 from forge.agent.parallel import ParallelTaskResult, ParallelTaskSpec, run_parallel_tasks
 from forge.config import load_config, resolve_forge_dir
 from forge.context.embeddings import LocalEmbeddingStore
+from forge.context.index import CodeIndex
 from forge.lsp.manager import LSPManager
 from forge.safety.policy import evaluate_command_policy
 from forge.safety.redact import redact_text
@@ -21,6 +23,7 @@ from forge.types import FinalVerdict, RunMode
 from forge.web.events import EventHub, InteractiveApprovalBridge
 from forge.web.fs_utils import _IGNORED_TREE_DIRS, strip_ansi
 from forge.web.git_ops import DiffHunk, apply_single_hunk, get_structured_diff_hunks
+from forge.web.ide_ops import ide_definition, ide_inline_complete, ide_references, ide_rename
 from forge.web.pty_session import InteractivePTYSession, is_pty_available
 
 _MAX_CHAT_TURNS = 8
@@ -63,6 +66,9 @@ class WorkbenchState:
         self._lsp: LSPManager | None = None
         self._emb_lock = threading.Lock()
         self._emb_store: LocalEmbeddingStore | None = None
+        self._idx_lock = threading.Lock()
+        self._code_index: CodeIndex | None = None
+        self._idx_last_sync: float = 0.0
 
     def close(self) -> None:
         self.cancel()
@@ -77,6 +83,11 @@ class WorkbenchState:
                 with contextlib.suppress(Exception):
                     self._emb_store.close()
                 self._emb_store = None
+        with self._idx_lock:
+            if self._code_index is not None:
+                with contextlib.suppress(Exception):
+                    self._code_index.close()
+                self._code_index = None
 
     def is_running(self) -> bool:
         with self._run_lock:
@@ -140,6 +151,44 @@ class WorkbenchState:
             mgr = self._lsp
         report = mgr.get_diagnostics(rel_path, wait_seconds=4.0)
         return report.model_dump()
+
+    def _get_synced_index(self, *, force: bool = False) -> CodeIndex:
+        if self._code_index is None:
+            self._code_index = CodeIndex(self.repo_root)
+            force = True
+        now = time.monotonic()
+        if force or (now - self._idx_last_sync) > 15.0:
+            self._code_index.sync()
+            self._idx_last_sync = now
+        return self._code_index
+
+    def invalidate_index(self) -> None:
+        with self._idx_lock:
+            self._idx_last_sync = 0.0
+
+    def ide_definition(self, name: str, *, current_path: str = "") -> dict[str, Any]:
+        with self._idx_lock:
+            return ide_definition(self._get_synced_index(), name, current_path=current_path)
+
+    def ide_references(self, name: str) -> dict[str, Any]:
+        with self._idx_lock:
+            return ide_references(self._get_synced_index(), name)
+
+    def ide_rename(
+        self, old_name: str, new_name: str, *, dry_run: bool = True, approved: bool = False
+    ) -> dict[str, Any]:
+        with self._idx_lock:
+            return ide_rename(
+                self.repo_root,
+                self._get_synced_index(),
+                old_name,
+                new_name,
+                dry_run=dry_run,
+                approved=approved,
+            )
+
+    def ide_complete(self, *, rel_path: str, prefix: str, suffix: str) -> dict[str, Any]:
+        return ide_inline_complete(self.repo_root, rel_path=rel_path, prefix=prefix, suffix=suffix)
 
     def semantic_search(self, query: str) -> list[dict[str, Any]]:
         cfg = load_config(repo_root=self.repo_root)

@@ -342,6 +342,8 @@ kbd {
 .diag-row { display: flex; align-items: baseline; gap: 8px; color: var(--text-soft); }
 .diag-row.sev-1 .diag-tag { color: var(--err); }
 .diag-row.sev-2 .diag-tag { color: var(--warn); }
+.diag-row.ref-row { cursor: pointer; padding: 2px 4px; border-radius: 4px; }
+.diag-row.ref-row:hover { background: var(--bg-hover); color: var(--text); }
 .diag-tag { flex-shrink: 0; font-weight: 600; }
 .dirty-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
 .code-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.2px; line-height: 1.62; }

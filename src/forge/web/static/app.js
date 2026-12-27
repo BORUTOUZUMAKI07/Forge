@@ -13,6 +13,10 @@
   let xtermInst = null;
   let termMode = "policy";
   let ptyPollTimer = null;
+  let aiTabEnabled = false;
+  let aiCompleteTimer = null;
+  let aiCompleteSeq = 0;
+  let renameTargetSym = "";
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("forge_theme", theme);
@@ -271,6 +275,62 @@
     syncEditModeUI();
   }
 
+  async function jumpToFileLine(rel, lineNo = 1, col = 0) {
+    await openFile(rel);
+    editMode = true;
+    syncEditModeUI();
+    if (cmEditor) cmEditor.jumpToLine(lineNo, col);
+  }
+
+  async function jumpToDefinition(sym) {
+    const cur = getActiveFilePath();
+    const { ok, data } = await api(
+      `/api/ide/definition?name=${encodeURIComponent(sym)}&path=${encodeURIComponent(cur)}`
+    );
+    if (!ok || !data.definitions || !data.definitions.length) {
+      return toast(`No definition found for ${sym}`);
+    }
+    const target = data.definitions[0];
+    await jumpToFileLine(target.path, target.line, 0);
+    toast(`${sym} → ${target.path}:${target.line}`);
+  }
+
+  async function showReferences(sym) {
+    const strip = $("diag-strip");
+    const { ok, data } = await api(`/api/ide/references?name=${encodeURIComponent(sym)}`);
+    const refs = ok ? (data.references || []) : [];
+    strip.classList.remove("hidden");
+    if (!refs.length) {
+      strip.innerHTML = `<div class="diag-row"><span class="diag-tag">REF</span><span>No references found for ${Render.esc(sym)}</span></div>`;
+      return;
+    }
+    strip.innerHTML = refs
+      .slice(0, 40)
+      .map(
+        (r) =>
+          `<div class="diag-row ref-row" data-ref-path="${Render.esc(r.path)}" data-ref-line="${Number(r.line || 1)}" data-ref-col="${Number(r.col || 0)}">` +
+          `<span class="diag-tag" style="color:${r.kind === "def" ? "var(--ok)" : "var(--accent)"}">${Render.esc((r.kind || "ref").toUpperCase())}</span>` +
+          `<span>${Render.esc(r.path)}:${Number(r.line || 1)}</span>` +
+          `</div>`
+      )
+      .join("");
+    strip.querySelectorAll(".ref-row").forEach((row) => {
+      row.onclick = () =>
+        jumpToFileLine(row.dataset.refPath, Number(row.dataset.refLine || 1), Number(row.dataset.refCol || 0));
+    });
+  }
+
+  function openRenameModal(sym) {
+    renameTargetSym = sym;
+    $("rename-old-label").textContent = sym;
+    $("rename-new-input").value = sym;
+    $("rename-preview").textContent = "Enter a new name and click Preview.";
+    $("btn-rename-apply").disabled = true;
+    $("rename-modal").classList.remove("hidden");
+    $("rename-new-input").focus();
+    $("rename-new-input").select();
+  }
+
   function ensureCM6(content, lang) {
     if (!window.ForgeCM6) return null;
     if (!cmEditor) {
@@ -286,6 +346,25 @@
           renderTabs();
         },
         onSave: () => saveActiveFile(),
+        onDefinition: (sym) => jumpToDefinition(sym),
+        onReferences: (sym) => showReferences(sym),
+        onRename: (sym) => openRenameModal(sym),
+        onCompleteRequest: ({ prefix, suffix, pos }) => {
+          if (!aiTabEnabled) return;
+          clearTimeout(aiCompleteTimer);
+          const seq = ++aiCompleteSeq;
+          const rel = getActiveFilePath();
+          if (!rel) return;
+          aiCompleteTimer = setTimeout(async () => {
+            const { ok, data } = await api("/api/ide/complete", {
+              method: "POST",
+              body: JSON.stringify({ path: rel, prefix, suffix }),
+            });
+            if (seq === aiCompleteSeq && ok && data.completion && cmEditor) {
+              cmEditor.setGhostText(data.completion, pos);
+            }
+          }, 650);
+        },
       });
     } else {
       cmEditor.setLang(lang);
@@ -1014,6 +1093,54 @@
     if (!rel) return toast("Open a file first.");
     runDiagnostics(rel, false);
   };
+  $("btn-ai-tab").onclick = () => {
+    aiTabEnabled = !aiTabEnabled;
+    $("btn-ai-tab").classList.toggle("on", aiTabEnabled);
+    if (!aiTabEnabled && cmEditor) cmEditor.setGhostText("");
+    toast(aiTabEnabled ? "AI Tab autocomplete enabled (Tab to accept)" : "AI Tab autocomplete paused");
+  };
+  $("btn-close-rename").onclick = () => $("rename-modal").classList.add("hidden");
+  $("rename-modal").onclick = (e) => { if (e.target.id === "rename-modal") $("rename-modal").classList.add("hidden"); };
+  $("btn-rename-preview").onclick = async () => {
+    const nextName = $("rename-new-input").value.trim();
+    const { ok, data } = await api("/api/ide/rename", {
+      method: "POST",
+      body: JSON.stringify({ old_name: renameTargetSym, new_name: nextName, dry_run: true }),
+    });
+    if (!ok) {
+      $("rename-preview").textContent = data.error || "Preview failed.";
+      $("btn-rename-apply").disabled = true;
+      return;
+    }
+    if (!data.total_edits) {
+      $("rename-preview").textContent = "No indexed occurrences found.";
+      $("btn-rename-apply").disabled = true;
+      return;
+    }
+    $("rename-preview").innerHTML =
+      `<div style="color:var(--text);margin-bottom:4px">${data.total_edits} edit(s) across ${data.file_count} file(s):</div>` +
+      (data.files || [])
+        .map((f) => `<div class="mono" style="font-size:11px">${Render.esc(f.path)} (${f.count} · L${f.lines.slice(0, 5).join(",")})</div>`)
+        .join("");
+    $("btn-rename-apply").disabled = false;
+  };
+  $("btn-rename-apply").onclick = async () => {
+    const nextName = $("rename-new-input").value.trim();
+    const { ok, data } = await api("/api/ide/rename", {
+      method: "POST",
+      body: JSON.stringify({ old_name: renameTargetSym, new_name: nextName, dry_run: false, approved: true }),
+    });
+    if (!ok) return toast(data.error || "Rename failed");
+    (data.applied_files || []).forEach((p) => fileCache.delete(p));
+    $("rename-modal").classList.add("hidden");
+    const active = getActiveFilePath();
+    if (active && (data.applied_files || []).includes(active)) {
+      openFile(active);
+    }
+    refreshGit();
+    refreshDiff();
+    toast(`Renamed ${renameTargetSym} → ${nextName} (${data.total_edits} edits)`);
+  };
   $("code-editor").addEventListener("input", () => {
     const rel = getActiveFilePath();
     if (!rel) return;
@@ -1384,7 +1511,29 @@
   });
 
   // Settings
-  const openSettings = () => { loadStatus(); $("settings-modal").classList.remove("hidden"); };
+  const loadProviderStatus = async () => {
+    const { ok, data } = await api("/api/providers/status");
+    if (!ok) return;
+    if (data.provider_order && !$("set-provider-order").value) {
+      $("set-provider-order").value = data.provider_order.join(",");
+    }
+    if (data.default_model && !$("set-default-model").value) {
+      $("set-default-model").value = data.default_model;
+    }
+    if (data.fast_model && !$("set-fast-model").value) {
+      $("set-fast-model").value = data.fast_model;
+    }
+    const badges = $("provider-badges");
+    const existing = badges.querySelector(".ollama-live-chip");
+    if (existing) existing.remove();
+    const chip = document.createElement("span");
+    chip.className = `chip ollama-live-chip ${data.ollama_reachable ? "ok" : ""}`;
+    chip.textContent = data.ollama_reachable
+      ? `ollama server: online (${(data.ollama_models || []).length} models)`
+      : "ollama server: offline";
+    badges.appendChild(chip);
+  };
+  const openSettings = () => { loadStatus(); loadProviderStatus(); $("settings-modal").classList.remove("hidden"); };
   $("btn-settings").onclick = openSettings;
   $("rail-settings").onclick = openSettings;
   $("btn-close-settings").onclick = () => $("settings-modal").classList.add("hidden");
@@ -1404,6 +1553,9 @@
       ANTHROPIC_API_KEY: $("set-anthropic").value,
       OLLAMA_MODEL: $("set-ollama").value,
       OLLAMA_EMBED_MODEL: $("set-ollama-embed").value,
+      PROVIDER_ORDER: $("set-provider-order").value,
+      DEFAULT_MODEL: $("set-default-model").value,
+      FAST_MODEL: $("set-fast-model").value,
     };
     const r = await api("/api/settings", { method: "POST", body: JSON.stringify({ values }) });
     $("settings-msg").textContent = r.data.ok ? `Saved: ${(r.data.updated_keys || []).join(", ")}` : (r.data.error || "No changes");
@@ -1427,7 +1579,7 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && editMode) { e.preventDefault(); saveActiveFile(); }
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); switchSide("search"); $("search-input").focus(); }
     if ((e.ctrlKey || e.metaKey) && e.key === "`") { e.preventDefault(); $("btn-terminal").click(); }
-    if (e.key === "Escape") { $("palette-modal").classList.add("hidden"); $("settings-modal").classList.add("hidden"); closePopover(); }
+    if (e.key === "Escape") { $("palette-modal").classList.add("hidden"); $("settings-modal").classList.add("hidden"); $("rename-modal").classList.add("hidden"); closePopover(); }
   });
 
   // Boot

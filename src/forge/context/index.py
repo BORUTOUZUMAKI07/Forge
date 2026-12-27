@@ -365,7 +365,7 @@ class CodeIndex:
         self.max_files = max(1, max_files)
         self.max_refs_per_file = max(1, max_refs_per_file)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        self._conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA busy_timeout=15000;")

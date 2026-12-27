@@ -146,6 +146,7 @@
           <div class="row" style="gap:2px">
             <span id="code-lang" class="faint mono" style="font-size:10.5px;margin-right:4px">text</span>
             <button id="btn-check-diags" class="btn sm ghost" title="Run LSP / AST diagnostics"><span data-icon="shield" data-size="11"></span>Checks</button>
+            <button id="btn-ai-tab" class="btn sm ghost" title="Toggle opt-in AI ghost-text autocomplete (Tab to accept)">AI Tab</button>
             <button id="btn-edit-mode" class="btn sm ghost" title="Toggle edit mode (Ctrl+E)"><span data-icon="code" data-size="11"></span>Edit</button>
             <button id="btn-save-file" class="btn sm solid hidden" title="Save (Ctrl+S)">Save</button>
             <button id="btn-attach-active" class="btn sm ghost" title="Attach to Agent"><span data-icon="at" data-size="11"></span>Attach</button>
@@ -406,6 +407,9 @@
             <label class="label">ANTHROPIC_API_KEY</label><input id="set-anthropic" class="input" type="password" placeholder="Leave blank to keep existing" />
             <label class="label">OLLAMA_MODEL (offline local)</label><input id="set-ollama" class="input" placeholder="e.g. qwen2.5-coder:7b" />
             <label class="label">OLLAMA_EMBED_MODEL (semantic search)</label><input id="set-ollama-embed" class="input" placeholder="e.g. nomic-embed-text" />
+            <label class="label">PROVIDER_ORDER (comma-separated priority)</label><input id="set-provider-order" class="input" placeholder="e.g. anthropic,openai,groq,gemini,openrouter,ollama" />
+            <label class="label">DEFAULT_MODEL</label><input id="set-default-model" class="input" placeholder="Optional override (e.g. anthropic:claude-sonnet-4-20250514)" />
+            <label class="label">FAST_MODEL</label><input id="set-fast-model" class="input" placeholder="Optional fast model for AI Tab / planning" />
             <div class="row" style="margin-top:14px">
               <button id="btn-save-settings" class="btn solid">Save to .env</button>
               <span id="settings-msg" class="muted" style="font-size:11.5px"></span>
@@ -430,11 +434,32 @@
                 <tr><td><kbd>Ctrl+Shift+F</kbd></td><td>Search Repository</td></tr>
                 <tr><td><kbd>Ctrl+`</kbd></td><td>Toggle Terminal</td></tr>
                 <tr><td><kbd>Ctrl+Enter</kbd></td><td>Run Agent Task</td></tr>
+                <tr><td><kbd>F12</kbd> / <kbd>Ctrl+Click</kbd></td><td>Go to Definition (AST / tree-sitter)</td></tr>
+                <tr><td><kbd>Shift+F12</kbd></td><td>Find All References</td></tr>
+                <tr><td><kbd>F2</kbd></td><td>Rename Symbol (preview-first)</td></tr>
+                <tr><td><kbd>Tab</kbd> / <kbd>Esc</kbd></td><td>Accept / Dismiss AI Ghost Text</td></tr>
                 <tr><td><kbd>Esc</kbd></td><td>Close Modal / Popover</td></tr>
               </tbody>
             </table>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename Symbol Modal (preview-first) -->
+  <div id="rename-modal" class="modal hidden">
+    <div class="palette-box" style="padding:14px 16px;display:flex;flex-direction:column;gap:10px">
+      <div class="row" style="justify-content:space-between">
+        <span style="font-weight:600;color:var(--text)">Rename Symbol</span>
+        <button id="btn-close-rename" class="icon-btn xs"><span data-icon="x" data-size="13"></span></button>
+      </div>
+      <div class="faint mono" style="font-size:11.5px">Symbol: <span id="rename-old-label" style="color:var(--text)"></span></div>
+      <input id="rename-new-input" class="input" placeholder="New identifier name…" autocomplete="off" />
+      <div id="rename-preview" class="muted" style="font-size:11.5px;max-height:160px;overflow-y:auto"></div>
+      <div class="row" style="justify-content:flex-end">
+        <button id="btn-rename-preview" class="btn sm">Preview</button>
+        <button id="btn-rename-apply" class="btn sm solid" disabled>Apply Rename</button>
       </div>
     </div>
   </div>

@@ -140,6 +140,7 @@ def update_local_env(repo_root: Path, updates: dict[str, str]) -> dict[str, Any]
         "OLLAMA_EMBED_MODEL",
         "DEFAULT_MODEL",
         "FAST_MODEL",
+        "PROVIDER_ORDER",
         "FORGE_MODE",
     }
     clean_updates: dict[str, str] = {}
