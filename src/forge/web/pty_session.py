@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-_MAX_SCROLLBACK = 64_000
+_MAX_SCROLLBACK = 128_000
 _ANSI_CSI_RE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|\x07"
 )
@@ -106,11 +106,10 @@ class InteractivePTYSession:
         return True, "Interactive PTY started."
 
     def _append(self, chunk: str) -> None:
-        cleaned = _strip_control(chunk)
-        if not cleaned:
+        if not chunk:
             return
         with self._lock:
-            self._buffer += cleaned
+            self._buffer += chunk
             if len(self._buffer) > _MAX_SCROLLBACK:
                 self._buffer = self._buffer[-_MAX_SCROLLBACK:]
 
@@ -162,11 +161,11 @@ class InteractivePTYSession:
             except Exception:
                 return False
 
-    def read_output(self) -> str:
+    def read_output(self, *, raw: bool = False) -> str:
         with self._lock:
             out = self._buffer
             self._buffer = ""
-            return out
+        return out if raw else _strip_control(out)
 
     def resize(self, cols: int, rows: int) -> None:
         self.cols = max(20, min(cols, 400))

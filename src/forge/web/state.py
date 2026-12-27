@@ -206,7 +206,7 @@ class WorkbenchState:
             )
         )
 
-    def pty_read(self) -> dict[str, Any]:
+    def pty_read(self, *, raw: bool = False) -> dict[str, Any]:
         with self._pty_lock:
             session = self._pty
         if session is None:
@@ -214,7 +214,7 @@ class WorkbenchState:
         return {
             "available": is_pty_available(),
             "running": session.is_alive,
-            "output": session.read_output(),
+            "output": session.read_output(raw=raw),
         }
 
     def pty_resize(self, cols: int, rows: int) -> dict[str, Any]:

@@ -76,19 +76,24 @@ def validate_workflows(root: Path = ROOT) -> None:
 
 
 def validate_web_ide_vendor(root: Path = ROOT) -> None:
-    cm6 = root / "src" / "forge" / "web" / "static" / "vendor" / "cm6.js"
-    if not cm6.is_file() or cm6.stat().st_size == 0:
-        raise AssertionError(f"Missing or empty CodeMirror 6 bundle: {cm6}")
+    vendor_dir = root / "src" / "forge" / "web" / "static" / "vendor"
     node = shutil.which("node")
-    if node:
-        proc = subprocess.run(
-            [node, "--check", str(cm6)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise AssertionError(f"node --check failed for {cm6}:\n{proc.stderr}")
+    for js_name in ("cm6.js", "xterm.js"):
+        fp = vendor_dir / js_name
+        if not fp.is_file() or fp.stat().st_size == 0:
+            raise AssertionError(f"Missing or empty vendor JS bundle: {fp}")
+        if node:
+            proc = subprocess.run(
+                [node, "--check", str(fp)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise AssertionError(f"node --check failed for {fp}:\n{proc.stderr}")
+    xterm_css = vendor_dir / "xterm.css"
+    if not xterm_css.is_file() or xterm_css.stat().st_size == 0:
+        raise AssertionError(f"Missing or empty vendor CSS bundle: {xterm_css}")
 
 
 def main() -> int:
@@ -96,7 +101,7 @@ def main() -> int:
     validate_website()
     validate_web_ide_vendor()
     validate_workflows()
-    print("Asset validation PASS (VS Code extension, website, CM6 vendor, GitHub workflows).")
+    print("Asset validation PASS (VS Code extension, website, CM6/xterm vendor, GitHub workflows).")
     return 0
 
 

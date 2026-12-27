@@ -198,6 +198,18 @@ def test_web_server_serves_vendor_cm6_and_blocks_traversal(tmp_path: Path) -> No
             assert len(body) > 50_000
             assert b"ForgeCM6" in body
 
+        with urllib.request.urlopen(f"{srv.base_url}/static/vendor/xterm.js", timeout=5) as resp:
+            assert resp.status == 200
+            assert "javascript" in resp.headers.get("Content-Type", "")
+            xbody = resp.read()
+            assert len(xbody) > 50_000
+            assert b"ForgeXterm" in xbody
+
+        with urllib.request.urlopen(f"{srv.base_url}/static/vendor/xterm.css", timeout=5) as resp:
+            assert resp.status == 200
+            assert "css" in resp.headers.get("Content-Type", "")
+            assert len(resp.read()) > 1_000
+
         for bad in ("/static/vendor/../server.py", "/static/a/b/c.js", "/static/..%2fserver.py"):
             req = urllib.request.Request(f"{srv.base_url}{bad}")
             with pytest.raises(urllib.error.HTTPError) as exc_info:
@@ -240,7 +252,7 @@ def test_web_server_pty_api_roundtrip(tmp_path: Path) -> None:
         out = ""
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline and marker not in out:
-            _, rres = _http_json(f"{srv.base_url}/api/pty/read", token=srv.token)
+            _, rres = _http_json(f"{srv.base_url}/api/pty/read?raw=1", token=srv.token)
             out += str(rres.get("output") or "")
             time.sleep(0.1)
         assert marker in out

@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Forge</title>
+  <link rel="stylesheet" href="/static/vendor/xterm.css" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -358,7 +359,8 @@
       </div>
     </div>
     <pre id="term-output" class="term-out">Ready. Enter a safe command (e.g. git status, cd src, pytest -q, ruff check .).</pre>
-    <div class="term-bar">
+    <div id="pty-xterm-host" class="pty-xterm-host hidden"></div>
+    <div id="term-bar" class="term-bar">
       <span id="term-prompt" class="mono faint">❯</span>
       <input id="term-input" class="term-input" placeholder="Command… (↑/↓ history)" />
       <button id="btn-term-run" class="btn sm">Run</button>
@@ -442,6 +444,7 @@
   <script src="/static/icons.js"></script>
   <script src="/static/markdown.js"></script>
   <script src="/static/vendor/cm6.js"></script>
+  <script src="/static/vendor/xterm.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

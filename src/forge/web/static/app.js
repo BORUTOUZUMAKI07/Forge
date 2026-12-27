@@ -10,6 +10,7 @@
 
   // Theme (persisted)
   let cmEditor = null;
+  let xtermInst = null;
   let termMode = "policy";
   let ptyPollTimer = null;
   function applyTheme(theme) {
@@ -17,6 +18,7 @@
     localStorage.setItem("forge_theme", theme);
     $("theme-ico").innerHTML = Icons.svg(theme === "dark" ? "sun" : "moon", 14);
     if (cmEditor) cmEditor.setTheme(theme);
+    if (xtermInst) xtermInst.setTheme(theme);
   }
   applyTheme(localStorage.getItem("forge_theme") || "dark");
   $("btn-theme").onclick = () => {
@@ -1229,58 +1231,106 @@
     toast("Saved rules & memory.");
   };
 
-  // Terminal (Policy-gated + optional interactive PTY)
+  // Terminal (Policy-gated + optional interactive VT100 PTY via offline xterm.js)
+  const useXterm = () => Boolean(window.ForgeXterm);
   const stopPTYPoll = () => {
     if (ptyPollTimer) { clearInterval(ptyPollTimer); ptyPollTimer = null; }
   };
+  const fitAndResizePTY = () => {
+    if (!xtermInst || termMode !== "pty" || $("terminal-drawer").classList.contains("hidden")) return;
+    const dims = xtermInst.fit();
+    api("/api/pty/resize", { method: "POST", body: JSON.stringify(dims) });
+  };
+  const ensureXterm = () => {
+    if (!useXterm()) return null;
+    if (!xtermInst) {
+      xtermInst = window.ForgeXterm.createTerminal($("pty-xterm-host"), {
+        theme: document.documentElement.getAttribute("data-theme") || "dark",
+        onData: (data) => {
+          if (termMode === "pty") {
+            api("/api/pty/write", { method: "POST", body: JSON.stringify({ data }) });
+          }
+        },
+      });
+    }
+    return xtermInst;
+  };
+  const syncTermUI = (mode) => {
+    const isPty = mode === "pty";
+    const xtermActive = isPty && useXterm();
+    $("term-mode-policy").classList.toggle("active", !isPty);
+    $("term-mode-pty").classList.toggle("active", isPty);
+    $("btn-pty-ctrlc").classList.toggle("hidden", !isPty);
+    $("btn-pty-stop").classList.toggle("hidden", !isPty);
+    $("term-output").classList.toggle("hidden", xtermActive);
+    $("term-bar").classList.toggle("hidden", xtermActive);
+    $("pty-xterm-host").classList.toggle("hidden", !xtermActive);
+  };
   const pollPTY = async () => {
-    const { ok, data } = await api("/api/pty/read");
+    const rawFlag = useXterm() ? "1" : "0";
+    const { ok, data } = await api(`/api/pty/read?raw=${rawFlag}`);
     if (!ok) return;
     if (data.output) {
-      const out = $("term-output");
-      out.textContent += data.output;
-      out.scrollTop = out.scrollHeight;
+      if (xtermInst && useXterm()) {
+        xtermInst.write(data.output);
+      } else {
+        const out = $("term-output");
+        out.textContent += data.output;
+        out.scrollTop = out.scrollHeight;
+      }
     }
   };
   const setTermMode = async (mode) => {
     termMode = mode;
-    $("term-mode-policy").classList.toggle("active", mode === "policy");
-    $("term-mode-pty").classList.toggle("active", mode === "pty");
-    $("btn-pty-ctrlc").classList.toggle("hidden", mode !== "pty");
-    $("btn-pty-stop").classList.toggle("hidden", mode !== "pty");
+    syncTermUI(mode);
     if (mode === "pty") {
-      const r = await api("/api/pty/start", { method: "POST", body: JSON.stringify({ cols: 120, rows: 30 }) });
-      const out = $("term-output");
+      const inst = ensureXterm();
+      const dims = inst ? inst.fit() : { cols: 120, rows: 30 };
+      const r = await api("/api/pty/start", { method: "POST", body: JSON.stringify(dims) });
       if (!r.ok) {
-        out.textContent += `\n[pty unavailable] ${r.data.error || "failed"}\n`;
-        out.scrollTop = out.scrollHeight;
+        const msg = `[pty unavailable] ${r.data.error || "failed"}`;
+        if (inst) inst.write(`\r\n${msg}\r\n`);
+        else { $("term-output").textContent += `\n${msg}\n`; }
         setTermMode("policy");
         return;
       }
-      out.textContent += `\n[interactive PTY active — real shell session]\n`;
-      out.scrollTop = out.scrollHeight;
+      if (inst) {
+        inst.focus();
+        setTimeout(fitAndResizePTY, 60);
+      } else {
+        $("term-output").textContent += `\n[interactive PTY active]\n`;
+        $("term-output").scrollTop = $("term-output").scrollHeight;
+      }
       stopPTYPoll();
-      ptyPollTimer = setInterval(pollPTY, 220);
+      ptyPollTimer = setInterval(pollPTY, useXterm() ? 80 : 220);
       pollPTY();
     } else {
       stopPTYPoll();
     }
   };
+  window.addEventListener("resize", fitAndResizePTY);
   $("term-mode-policy").onclick = () => setTermMode("policy");
   $("term-mode-pty").onclick = () => setTermMode("pty");
   $("btn-pty-ctrlc").onclick = () => api("/api/pty/write", { method: "POST", body: JSON.stringify({ data: "\x03" }) });
   $("btn-pty-stop").onclick = async () => {
     stopPTYPoll();
     await api("/api/pty/stop", { method: "POST" });
-    $("term-output").textContent += "\n[PTY stopped]\n";
+    if (xtermInst) xtermInst.write("\r\n[PTY stopped]\r\n");
+    else $("term-output").textContent += "\n[PTY stopped]\n";
     setTermMode("policy");
   };
   $("btn-terminal").onclick = () => {
     const hidden = $("terminal-drawer").classList.toggle("hidden");
     $("btn-terminal").classList.toggle("active", !hidden);
     if (!hidden) {
-      $("term-input").focus();
-      if (termMode === "pty" && !ptyPollTimer) ptyPollTimer = setInterval(pollPTY, 220);
+      if (termMode === "pty" && xtermInst) {
+        fitAndResizePTY();
+        xtermInst.focus();
+        if (!ptyPollTimer) ptyPollTimer = setInterval(pollPTY, 80);
+      } else {
+        $("term-input").focus();
+        if (termMode === "pty" && !ptyPollTimer) ptyPollTimer = setInterval(pollPTY, 220);
+      }
     } else {
       stopPTYPoll();
     }
@@ -1290,7 +1340,10 @@
     $("terminal-drawer").classList.add("hidden");
     $("btn-terminal").classList.remove("active");
   };
-  $("btn-clear-terminal").onclick = () => ($("term-output").textContent = "");
+  $("btn-clear-terminal").onclick = () => {
+    if (termMode === "pty" && xtermInst) xtermInst.clear();
+    else $("term-output").textContent = "";
+  };
   const runTerm = async () => {
     const cmd = $("term-input").value.trim();
     if (!cmd) return;

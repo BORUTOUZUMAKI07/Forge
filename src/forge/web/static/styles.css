@@ -665,6 +665,10 @@ kbd {
   flex: 1; margin: 0; padding: 10px 14px; font-family: var(--mono); font-size: 11.8px;
   line-height: 1.52; color: var(--text-soft); overflow-y: auto; white-space: pre-wrap;
 }
+.pty-xterm-host {
+  flex: 1; min-height: 0; overflow: hidden; padding: 4px 6px 2px; background: var(--bg-app);
+}
+.pty-xterm-host .xterm { height: 100%; }
 .term-bar {
   display: flex; align-items: center; gap: 8px; padding: 6px 12px;
   border-top: 1px solid var(--line); background: var(--bg-chrome);

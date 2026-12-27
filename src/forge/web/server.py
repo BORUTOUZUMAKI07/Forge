@@ -394,7 +394,8 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 self._send_json(ws.pty_status())
                 return
             if path == "/api/pty/read":
-                self._send_json(ws.pty_read())
+                raw_flag = query.get("raw", ["0"])[0] in {"1", "true", "yes"}
+                self._send_json(ws.pty_read(raw=raw_flag))
                 return
             self._send_json({"error": "Unknown API endpoint."}, status=HTTPStatus.NOT_FOUND)
 
