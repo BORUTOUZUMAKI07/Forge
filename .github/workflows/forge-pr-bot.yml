@@ -45,15 +45,23 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           PR_NUMBER: ${{ github.event.inputs.pr_number || github.event.issue.number }}
         run: |
-          if [ -z "${GROQ_API_KEY}${GEMINI_API_KEY}${OPENROUTER_API_KEY}" ]; then
+          if [ -z "${GROQ_API_KEY}${GEMINI_API_KEY}${OPENROUTER_API_KEY}${OPENAI_API_KEY}${ANTHROPIC_API_KEY}" ]; then
             echo "No model API key secret configured; skipping Forge review."
             exit 0
           fi
           gh pr checkout "$PR_NUMBER"
-          git diff origin/main...HEAD > /tmp/pr.diff
-          echo "Forge PR Bot ready — review triggered for PR #${PR_NUMBER}."
-          uv run forge review --repo . --json > /tmp/forge_review.json || true
-          COMMENT=$(python -c "import json; d=json.load(open('/tmp/forge_review.json')); print(d.get('review') or d.get('summary') or 'No findings.')" 2>/dev/null || echo "Forge review did not produce JSON output.")
-          gh pr comment "$PR_NUMBER" --body "### Forge Read-Only Review\n\n${COMMENT}"
+          uv run forge review --repo . --base origin/main --json > /tmp/forge_review.json || true
+          uv run python -c "
+          import json, pathlib
+          try:
+              data = json.loads(pathlib.Path('/tmp/forge_review.json').read_text(encoding='utf-8'))
+              body = data.get('review') or data.get('summary') or 'No findings.'
+          except Exception:
+              body = 'Forge review did not produce valid JSON output.'
+          pathlib.Path('/tmp/forge_comment.md').write_text('### Forge Read-Only Review\n\n' + str(body) + '\n', encoding='utf-8')
+          "
+          gh pr comment "$PR_NUMBER" --body-file /tmp/forge_comment.md

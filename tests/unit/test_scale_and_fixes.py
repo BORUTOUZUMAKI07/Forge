@@ -269,3 +269,86 @@ def test_quiet_http_server_suppresses_benign_disconnects(
         assert "10053" not in captured.err
     finally:
         srv.shutdown()
+
+
+def test_cli_review_base_ref_reviews_committed_branch_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from unittest.mock import MagicMock
+
+    from typer.testing import CliRunner
+
+    import forge.cli as cli_mod
+    from forge.types import ModelResponse
+
+    _init_git(tmp_path)
+    base_branch = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    subprocess.run(["git", "checkout", "-b", "feat/review-test"], cwd=tmp_path, check=True)
+    (tmp_path / "app.py").write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "bump x"], cwd=tmp_path, check=True, capture_output=True)
+
+    fake_gw = MagicMock()
+    fake_gw.complete.return_value = ModelResponse(
+        provider="fake",
+        model="fake-m",
+        text="Looks clean; x changed from 1 to 2.",
+        total_tokens=15,
+    )
+    monkeypatch.setattr(cli_mod, "build_gateway", lambda cfg: fake_gw)
+
+    result = CliRunner().invoke(
+        cli_mod.app, ["review", "--repo", str(tmp_path), "--base", base_branch, "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["status"] == "reviewed"
+    assert data["changed_files"] == ["app.py"]
+    assert "Looks clean" in data["review"]
+    fake_gw.close.assert_called_once()
+
+
+def test_git_push_against_local_bare_remote(tmp_path: Path) -> None:
+    from forge.web.git_ops import git_push
+
+    bare = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    work.mkdir()
+    _init_git(work)
+    subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=work, check=True)
+
+    denied = git_push(work, approved=False)
+    assert denied["ok"] is False
+    pushed = git_push(work, approved=True)
+    assert pushed["ok"] is True, pushed
+    refs = subprocess.run(
+        ["git", "--git-dir", str(bare), "branch", "--list"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert refs
+
+
+def test_validate_assets_script_passes() -> None:
+    proc = subprocess.run(
+        [
+            str(Path(__file__).resolve().parents[2] / ".venv" / "Scripts" / "python.exe")
+            if (Path(__file__).resolve().parents[2] / ".venv" / "Scripts" / "python.exe").is_file()
+            else __import__("sys").executable,
+            str(Path(__file__).resolve().parents[2] / "scripts" / "validate_assets.py"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "PASS" in proc.stdout

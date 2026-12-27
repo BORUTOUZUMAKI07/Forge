@@ -47,6 +47,9 @@ jobs:
       - name: Offline eval harness (scripted CI replay)
         run: uv run forge eval --suite tasks/ --offline
 
+      - name: Validate VS Code extension, website, and workflows
+        run: uv run python scripts/validate_assets.py
+
   security:
     runs-on: ubuntu-latest
     steps:

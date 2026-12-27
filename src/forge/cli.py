@@ -1319,10 +1319,15 @@ def export_cmd(
 @app.command()
 def review(
     repo: Path = typer.Option(Path("."), "--repo", help="Target local git repository path."),
+    base: str | None = typer.Option(
+        None,
+        "--base",
+        help="Optional base git ref (e.g. origin/main) to review committed `base...HEAD` diff.",
+    ),
     model: str | None = typer.Option(None, "--model", help="Override DEFAULT_MODEL."),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
-    """Run an independent, read-only code review over the current git diff."""
+    """Run an independent, read-only code review over working-tree, staged, or `base...HEAD` diff."""
     repo_root = repo.resolve()
     if not repo_root.is_dir():
         console.print(f"[bold red]Repo directory not found:[/bold red] {repo_root}")
@@ -1348,25 +1353,49 @@ def review(
         )
         return proc.stdout if proc.returncode == 0 else ""
 
-    status_out = _git("status", "--short").rstrip("\r\n")
-    changed_names: list[str] = []
-    for line in status_out.splitlines():
-        if len(line) <= 3:
-            continue
-        raw_entry = line[3:].strip()
-        if " -> " in raw_entry:
-            raw_entry = raw_entry.rsplit(" -> ", 1)[1].strip()
-        norm_entry = raw_entry.strip('"').replace("\\", "/")
-        if norm_entry.startswith(".forge/") or is_sensitive_read_path(norm_entry):
-            continue
-        changed_names.append(norm_entry)
-    diff_out = ""
-    if changed_names:
-        diff_out = _git("diff", "--", *changed_names).strip()
-        if not diff_out:
-            diff_out = _git("diff", "--staged", "--", *changed_names).strip()
+    if base is not None and base.strip():
+        base_ref = base.strip()
+        if base_ref.startswith("-") or " " in base_ref:
+            console.print(f"[bold red]Invalid --base ref:[/bold red] {escape(base_ref)}")
+            raise typer.Exit(code=5)
+        raw_names = _git("diff", "--name-only", f"{base_ref}...HEAD")
+        changed_names = [
+            ln.strip().replace("\\", "/")
+            for ln in raw_names.splitlines()
+            if ln.strip()
+            and not ln.strip().replace("\\", "/").startswith(".forge/")
+            and not is_sensitive_read_path(ln.strip().replace("\\", "/"))
+        ]
+        status_out = "\n".join(changed_names)
+        diff_out = (
+            _git("diff", f"{base_ref}...HEAD", "--", *changed_names).strip()
+            if changed_names
+            else ""
+        )
+    else:
+        status_out = _git("status", "--short").rstrip("\r\n")
+        changed_names = []
+        for line in status_out.splitlines():
+            if len(line) <= 3:
+                continue
+            raw_entry = line[3:].strip()
+            if " -> " in raw_entry:
+                raw_entry = raw_entry.rsplit(" -> ", 1)[1].strip()
+            norm_entry = raw_entry.strip('"').replace("\\", "/")
+            if norm_entry.startswith(".forge/") or is_sensitive_read_path(norm_entry):
+                continue
+            changed_names.append(norm_entry)
+        diff_out = ""
+        if changed_names:
+            diff_out = _git("diff", "--", *changed_names).strip()
+            if not diff_out:
+                diff_out = _git("diff", "--staged", "--", *changed_names).strip()
     if not diff_out:
-        msg = "No working-tree or staged git changes to review."
+        msg = (
+            f"No committed changes between {base}...HEAD to review."
+            if base
+            else "No working-tree or staged git changes to review."
+        )
         if as_json:
             typer.echo(json.dumps({"status": "clean", "findings": [], "summary": msg}))
         else:
