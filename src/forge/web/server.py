@@ -1,9 +1,11 @@
 """Pure-Python loopback-only HTTP + SSE server for the Forge Local Web IDE Workbench.
 
 Modularized into:
+- `forge.web.routes`: authenticated GET/POST `/api/*` dispatchers
 - `forge.web.fs_utils`: pruned tree walk, EOL/BOM-safe writes, safe env status/updates
 - `forge.web.events`: SSE EventHub & InteractiveApprovalBridge
 - `forge.web.state`: WorkbenchState controller (AgentRunner, diff cache, LSP, embeddings, shell)
+- `forge.web.ide_ops`: local Go-to-Def, Find Refs, Rename, AI Tab, provider status
 - `forge.web.git_ops`: safe git/GitHub & hunk helpers
 - `forge.web.security`: token, Host, and Origin CSRF guards
 """
@@ -14,7 +16,6 @@ import contextlib
 import json
 import mimetypes
 import queue
-import shutil
 import sys
 import threading
 import webbrowser
@@ -24,19 +25,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from forge.agent.walkthrough import load_walkthrough
-from forge.config import load_config, resolve_forge_dir
-from forge.errors import ConfigError, ForgeError
-from forge.safety.path_policy import (
-    is_protected_write_path,
-    is_sensitive_read_path,
-    validate_session_id,
-)
-from forge.safety.redact import redact_text
-from forge.store.db import ForgeStore
-from forge.store.lock import atomic_write_text
-from forge.store.traces import TraceWriter
-from forge.tools.search import _search_python, _search_with_rg
 from forge.web.events import EventHub as _EventHub
 from forge.web.events import InteractiveApprovalBridge as _InteractiveApprovalBridge
 from forge.web.fs_utils import _IGNORED_TREE_DIRS
@@ -45,15 +33,7 @@ from forge.web.fs_utils import read_safe_env_status as _read_safe_env_status
 from forge.web.fs_utils import strip_ansi as _strip_ansi
 from forge.web.fs_utils import update_local_env as _update_local_env
 from forge.web.fs_utils import write_preserving_eol_and_bom as _write_preserving_eol_and_bom
-from forge.web.git_ops import (
-    gh_create_pr,
-    git_checkout_branch,
-    git_commit,
-    git_push,
-    git_stage,
-    git_status_summary,
-)
-from forge.web.ide_ops import check_providers_status
+from forge.web.routes import dispatch_api_get, dispatch_api_post
 from forge.web.security import (
     COOKIE_NAME,
     extract_token,
@@ -63,7 +43,6 @@ from forge.web.security import (
     verify_token,
 )
 from forge.web.state import WorkbenchState as _WorkbenchState
-from forge.web.updater import check_for_updates
 
 __all__ = [
     "ForgeWebServer",
@@ -241,176 +220,11 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 return
             if not self._require_auth(query):
                 return
-            self._dispatch_api_get(path, query)
-
-        def _dispatch_api_get(self, path: str, query: dict[str, list[str]]) -> None:
-            ws = server_ref.state
-            repo = ws.repo_root
-
             if path == "/api/events":
                 self._handle_sse()
                 return
-            if path == "/api/status":
-                self._send_json(
-                    {
-                        "running": ws.is_running(),
-                        "parallel_running": ws.is_parallel_running(),
-                        "parallel_results": list(ws._parallel_results),
-                        "chat_turns": len(ws._chat_turns),
-                        "last_session_id": ws._last_session_id,
-                        "settings": _read_safe_env_status(repo),
-                        "pending_plan": ws._pending_plan,
-                        "pending_approval": ws.approvals.current(),
-                        "last_verdict": ws._last_verdict,
-                        "recent_events": ws.hub.recent(60),
-                    }
-                )
-                return
-            if path == "/api/files":
-                self._send_json({"files": _list_repo_tree(repo)})
-                return
-            if path in {"/api/file", "/api/diagnostics"}:
-                rel = (query.get("path", [""])[0] or "").strip()
-                if not rel:
-                    self._send_json({"error": "path is required"}, status=HTTPStatus.BAD_REQUEST)
-                    return
-                try:
-                    resolved = ws.jail.resolve(rel, must_exist=True)
-                    norm_rel = ws.jail.relative(resolved)
-                except ForgeError as exc:
-                    self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
-                    return
-                if is_sensitive_read_path(norm_rel):
-                    self._send_json(
-                        {"error": "Sensitive file access blocked."}, status=HTTPStatus.FORBIDDEN
-                    )
-                    return
-                if path == "/api/diagnostics":
-                    self._send_json(ws.get_diagnostics(norm_rel))
-                    return
-                if not resolved.is_file():
-                    self._send_json({"error": "Not a file."}, status=HTTPStatus.NOT_FOUND)
-                    return
-                text = resolved.read_text(encoding="utf-8", errors="replace")
-                self._send_json(
-                    {"path": norm_rel, "content": text[:200_000], "truncated": len(text) > 200_000}
-                )
-                return
-            if path == "/api/search":
-                pattern = (query.get("q", [""])[0] or "").strip()
-                if not pattern:
-                    self._send_json({"matches": [], "truncated": False})
-                    return
-                rg_bin = shutil.which("rg")
-                try:
-                    if rg_bin:
-                        matches, trunc = _search_with_rg(
-                            rg_bin=rg_bin,
-                            pattern=pattern,
-                            search_root=repo,
-                            repo_root=repo,
-                            glob=None,
-                            max_results=80,
-                            case_sensitive=False,
-                            timeout=10.0,
-                        )
-                    else:
-                        matches, trunc = _search_python(
-                            pattern=pattern,
-                            search_root=repo,
-                            repo_root=repo,
-                            glob=None,
-                            max_results=80,
-                            case_sensitive=False,
-                        )
-                    self._send_json({"matches": matches, "truncated": trunc})
-                except Exception as exc:
-                    self._send_json({"error": redact_text(str(exc)), "matches": []})
-                return
-            if path == "/api/semantic":
-                q_text = (query.get("q", [""])[0] or "").strip()
-                self._send_json({"results": ws.semantic_search(q_text) if q_text else []})
-                return
-            if path == "/api/parallel/status":
-                self._send_json(
-                    {"running": ws.is_parallel_running(), "results": list(ws._parallel_results)}
-                )
-                return
-            if path == "/api/sessions":
-                cfg = load_config(repo_root=repo)
-                db_path = resolve_forge_dir(repo, cfg) / "state.db"
-                if not db_path.is_file():
-                    self._send_json({"sessions": []})
-                    return
-                with ForgeStore(db_path) as store:
-                    items = [r.model_dump() for r in store.list_sessions(limit=50)]
-                self._send_json({"sessions": items})
-                return
-            if path in {"/api/walkthrough", "/api/logs"}:
-                sid = (query.get("session_id", [""])[0] or "").strip()
-                try:
-                    validate_session_id(sid)
-                except ConfigError as exc:
-                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                    return
-                fdir = resolve_forge_dir(repo, load_config(repo_root=repo))
-                if path == "/api/walkthrough":
-                    md = load_walkthrough(fdir, sid)
-                    self._send_json(
-                        {"session_id": sid, "markdown": redact_text(md) if md is not None else None}
-                    )
-                else:
-                    events = TraceWriter.read_events(fdir / "traces" / f"{sid}.jsonl", tail=100)
-                    self._send_json({"session_id": sid, "events": events})
-                return
-            if path == "/api/git/status":
-                self._send_json(git_status_summary(repo))
-                return
-            if path == "/api/git/diff":
-                staged = query.get("staged", ["0"])[0] in {"1", "true", "yes"}
-                hunks, raw = ws.refresh_hunks(staged=staged)
-                self._send_json({"staged": staged, "hunks": hunks, "raw": raw})
-                return
-            if path == "/api/rules":
-                rules_file = repo / "AGENTS.md"
-                mem_file = resolve_forge_dir(repo, load_config(repo_root=repo)) / "memory.md"
-                self._send_json(
-                    {
-                        "agents_md": rules_file.read_text(encoding="utf-8", errors="replace")
-                        if rules_file.is_file()
-                        else "",
-                        "memory_md": mem_file.read_text(encoding="utf-8", errors="replace")
-                        if mem_file.is_file()
-                        else "",
-                    }
-                )
-                return
-            if path == "/api/update-check":
-                self._send_json(check_for_updates())
-                return
-            if path == "/api/settings":
-                self._send_json(_read_safe_env_status(repo))
-                return
-            if path == "/api/providers/status":
-                self._send_json(check_providers_status(repo))
-                return
-            if path == "/api/ide/definition":
-                sym = (query.get("name", [""])[0] or "").strip()
-                cur_path = (query.get("path", [""])[0] or "").strip()
-                self._send_json(ws.ide_definition(sym, current_path=cur_path))
-                return
-            if path == "/api/ide/references":
-                sym = (query.get("name", [""])[0] or "").strip()
-                self._send_json(ws.ide_references(sym))
-                return
-            if path == "/api/pty/status":
-                self._send_json(ws.pty_status())
-                return
-            if path == "/api/pty/read":
-                raw_flag = query.get("raw", ["0"])[0] in {"1", "true", "yes"}
-                self._send_json(ws.pty_read(raw=raw_flag))
-                return
-            self._send_json({"error": "Unknown API endpoint."}, status=HTTPStatus.NOT_FOUND)
+            status_code, payload = dispatch_api_get(server_ref.state, path, query)
+            self._send_json(payload, status=status_code)
 
         def do_POST(self) -> None:
             if not self._check_host_origin():
@@ -423,225 +237,8 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 return
             if not self._require_auth(query):
                 return
-            self._dispatch_api_post(path, self._read_json_body())
-
-        def _dispatch_api_post(self, path: str, body: dict[str, Any]) -> None:
-            ws = server_ref.state
-            repo = ws.repo_root
-
-            if path == "/api/file/save":
-                rel = str(body.get("path") or "").strip()
-                content = body.get("content")
-                if not rel or not isinstance(content, str):
-                    self._send_json(
-                        {"ok": False, "error": "path and string content are required."},
-                        status=HTTPStatus.BAD_REQUEST,
-                    )
-                    return
-                try:
-                    resolved = ws.jail.resolve(rel, must_exist=False)
-                    norm_rel = ws.jail.relative(resolved)
-                except ForgeError as exc:
-                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.FORBIDDEN)
-                    return
-                if is_sensitive_read_path(norm_rel):
-                    self._send_json(
-                        {"ok": False, "error": "Sensitive file write blocked."},
-                        status=HTTPStatus.FORBIDDEN,
-                    )
-                    return
-                blocked, reason = is_protected_write_path(norm_rel)
-                if blocked:
-                    self._send_json({"ok": False, "error": reason}, status=HTTPStatus.FORBIDDEN)
-                    return
-                _write_preserving_eol_and_bom(resolved, content)
-                ws.invalidate_index()
-                self._send_json(
-                    {"ok": True, "path": norm_rel, "bytes": len(content.encode("utf-8"))}
-                )
-                return
-            if path == "/api/run":
-                task = str(body.get("task") or "").strip()
-                if not task:
-                    self._send_json(
-                        {"ok": False, "error": "Task is required."}, status=HTTPStatus.BAD_REQUEST
-                    )
-                    return
-                ok, msg = ws.start_run(
-                    task=task,
-                    mode=str(body.get("mode") or "edit"),
-                    sandbox=str(body.get("sandbox") or "host"),
-                    verify_command=str(body.get("verify_command") or ""),
-                    approve_plan=bool(body.get("approve_plan", True)),
-                    plan_only=bool(body.get("plan_only", False)),
-                    context_refs=list(body.get("context_refs") or []),
-                    continue_chat=bool(body.get("continue_chat", True)),
-                )
-                self._send_json(
-                    {"ok": ok, "message": msg}, status=HTTPStatus.OK if ok else HTTPStatus.CONFLICT
-                )
-                return
-            if path == "/api/chat/new":
-                ws.reset_chat()
-                self._send_json({"ok": True})
-                return
-            if path == "/api/steer":
-                instruction = str(body.get("instruction") or "").strip()
-                self._send_json({"ok": ws.steer(instruction) if instruction else False})
-                return
-            if path == "/api/cancel":
-                self._send_json({"ok": ws.cancel()})
-                return
-            if path == "/api/plan/decision":
-                raw_steps = body.get("steps")
-                steps = [str(s) for s in raw_steps] if isinstance(raw_steps, list) else None
-                self._send_json({"ok": ws.resolve_plan(bool(body.get("approved", False)), steps)})
-                return
-            if path == "/api/approval/decision":
-                self._send_json(
-                    {
-                        "ok": ws.approvals.resolve(
-                            str(body.get("id") or ""), str(body.get("decision") or "deny")
-                        )
-                    }
-                )
-                return
-            if path == "/api/parallel":
-                raw_tasks = body.get("tasks") or []
-                if not isinstance(raw_tasks, list) or not raw_tasks:
-                    self._send_json(
-                        {"ok": False, "error": "tasks list required"}, status=HTTPStatus.BAD_REQUEST
-                    )
-                    return
-                ok, msg = ws.start_parallel(raw_tasks)
-                self._send_json(
-                    {"ok": ok, "message": msg},
-                    status=HTTPStatus.ACCEPTED if ok else HTTPStatus.CONFLICT,
-                )
-                return
-            if path == "/api/git/checkout":
-                self._send_json(
-                    git_checkout_branch(
-                        repo, str(body.get("branch") or ""), create=bool(body.get("create", False))
-                    )
-                )
-                return
-            if path == "/api/git/stage":
-                self._send_json(
-                    git_stage(
-                        repo, str(body.get("path") or ""), unstage=bool(body.get("unstage", False))
-                    )
-                )
-                return
-            if path == "/api/git/hunk":
-                self._send_json(
-                    ws.apply_hunk(
-                        hunk_id=str(body.get("id") or ""),
-                        patch=str(body.get("patch") or ""),
-                        reverse=bool(body.get("reverse", False)),
-                    )
-                )
-                return
-            if path == "/api/git/commit":
-                self._send_json(git_commit(repo, str(body.get("message") or "")))
-                return
-            if path == "/api/git/push":
-                self._send_json(git_push(repo, approved=bool(body.get("approved", False))))
-                return
-            if path == "/api/git/pr":
-                self._send_json(
-                    gh_create_pr(
-                        repo,
-                        title=str(body.get("title") or ""),
-                        body=str(body.get("body") or ""),
-                        approved=bool(body.get("approved", False)),
-                    )
-                )
-                return
-            if path == "/api/rules":
-                target = str(body.get("target") or "memory_md")
-                content = str(body.get("content") or "")
-                if target == "agents_md":
-                    blocked, reason = is_protected_write_path("AGENTS.md")
-                    if blocked:
-                        self._send_json({"ok": False, "error": reason}, status=HTTPStatus.FORBIDDEN)
-                        return
-                    atomic_write_text(repo / "AGENTS.md", redact_text(content))
-                else:
-                    fdir = resolve_forge_dir(repo, load_config(repo_root=repo))
-                    atomic_write_text(fdir / "memory.md", redact_text(content))
-                self._send_json({"ok": True})
-                return
-            if path == "/api/settings":
-                res = _update_local_env(repo, body.get("values") or {})
-                self._send_json(
-                    res, status=HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
-                )
-                return
-            if path == "/api/ide/rename":
-                res = ws.ide_rename(
-                    str(body.get("old_name") or ""),
-                    str(body.get("new_name") or ""),
-                    dry_run=bool(body.get("dry_run", True)),
-                    approved=bool(body.get("approved", False)),
-                )
-                self._send_json(
-                    res, status=HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
-                )
-                return
-            if path == "/api/ide/complete":
-                rel = str(body.get("path") or "").strip()
-                res = ws.ide_complete(
-                    rel_path=rel,
-                    prefix=str(body.get("prefix") or ""),
-                    suffix=str(body.get("suffix") or ""),
-                )
-                self._send_json(res)
-                return
-            if path == "/api/terminal":
-                cmd = str(body.get("command") or "").strip()
-                if not cmd:
-                    self._send_json(
-                        {"ok": False, "error": "command is required"}, status=HTTPStatus.BAD_REQUEST
-                    )
-                    return
-                status_code, payload = ws.run_terminal_command(
-                    cmd, approved=bool(body.get("approved", False))
-                )
-                self._send_json(payload, status=status_code)
-                return
-            if path == "/api/pty/start":
-                try:
-                    cols = int(body.get("cols") or 120)
-                    rows = int(body.get("rows") or 30)
-                except (TypeError, ValueError):
-                    cols, rows = 120, 30
-                status_code, payload = ws.pty_start(cols=cols, rows=rows)
-                self._send_json(payload, status=status_code)
-                return
-            if path == "/api/pty/write":
-                data = body.get("data")
-                if not isinstance(data, str):
-                    self._send_json(
-                        {"ok": False, "error": "string data is required"},
-                        status=HTTPStatus.BAD_REQUEST,
-                    )
-                    return
-                status_code, payload = ws.pty_write(data)
-                self._send_json(payload, status=status_code)
-                return
-            if path == "/api/pty/resize":
-                try:
-                    cols = int(body.get("cols") or 120)
-                    rows = int(body.get("rows") or 30)
-                except (TypeError, ValueError):
-                    cols, rows = 120, 30
-                self._send_json(ws.pty_resize(cols, rows))
-                return
-            if path == "/api/pty/stop":
-                self._send_json(ws.pty_stop())
-                return
-            self._send_json({"error": "Unknown API endpoint."}, status=HTTPStatus.NOT_FOUND)
+            status_code, payload = dispatch_api_post(server_ref.state, path, self._read_json_body())
+            self._send_json(payload, status=status_code)
 
     return _Handler
 

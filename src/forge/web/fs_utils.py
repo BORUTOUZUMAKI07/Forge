@@ -29,11 +29,13 @@ _IGNORED_TREE_DIRS = frozenset(
         "build",
     }
 )
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|\x07"
+)
 
 
 def strip_ansi(text: str) -> str:
-    """Remove ANSI SGR/CSI escape sequences for clean plain-text terminal output."""
+    """Remove ANSI OSC/CSI/control escape sequences for clean plain-text terminal output."""
     return _ANSI_RE.sub("", text)
 
 

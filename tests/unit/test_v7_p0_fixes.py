@@ -32,8 +32,8 @@ from forge.safety.workspace import WorkspaceJail
 from forge.store.audit import AuditLog
 from forge.store.db import ForgeStore
 from forge.tools.base import ToolContext
-from forge.tools.extra import TodoTool
 from forge.tools.registry import build_default_registry
+from forge.tools.workspace_tools import TodoTool
 from forge.types import Message, ModelResponse, RunMode, VerdictStatus
 
 runner = CliRunner()

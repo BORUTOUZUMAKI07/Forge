@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import os
-import re
 import shutil
 import sys
 import threading
 from pathlib import Path
 from typing import Any
 
+from forge.web.fs_utils import strip_ansi
+
 _MAX_SCROLLBACK = 128_000
-_ANSI_CSI_RE = re.compile(
-    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|\x07"
-)
 
 
 def is_pty_available() -> bool:
@@ -27,7 +25,7 @@ def is_pty_available() -> bool:
 
 
 def _strip_control(text: str) -> str:
-    return _ANSI_CSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+    return strip_ansi(text).replace("\r\n", "\n").replace("\r", "\n")
 
 
 class InteractivePTYSession:

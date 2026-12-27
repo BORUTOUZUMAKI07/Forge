@@ -76,12 +76,18 @@ def validate_workflows(root: Path = ROOT) -> None:
 
 
 def validate_web_ide_vendor(root: Path = ROOT) -> None:
-    vendor_dir = root / "src" / "forge" / "web" / "static" / "vendor"
+    static_dir = root / "src" / "forge" / "web" / "static"
+    vendor_dir = static_dir / "vendor"
     node = shutil.which("node")
-    for js_name in ("cm6.js", "xterm.js"):
-        fp = vendor_dir / js_name
+    for fp in (
+        static_dir / "app.js",
+        static_dir / "diff_view.js",
+        static_dir / "terminal_ui.js",
+        vendor_dir / "cm6.js",
+        vendor_dir / "xterm.js",
+    ):
         if not fp.is_file() or fp.stat().st_size == 0:
-            raise AssertionError(f"Missing or empty vendor JS bundle: {fp}")
+            raise AssertionError(f"Missing or empty Web IDE JS asset: {fp}")
         if node:
             proc = subprocess.run(
                 [node, "--check", str(fp)],

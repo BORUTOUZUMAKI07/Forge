@@ -10,9 +10,7 @@
 
   // Theme (persisted)
   let cmEditor = null;
-  let xtermInst = null;
-  let termMode = "policy";
-  let ptyPollTimer = null;
+  let terminalCtrl = null;
   let aiTabEnabled = false;
   let aiCompleteTimer = null;
   let aiCompleteSeq = 0;
@@ -22,7 +20,7 @@
     localStorage.setItem("forge_theme", theme);
     $("theme-ico").innerHTML = Icons.svg(theme === "dark" ? "sun" : "moon", 14);
     if (cmEditor) cmEditor.setTheme(theme);
-    if (xtermInst) xtermInst.setTheme(theme);
+    if (terminalCtrl) terminalCtrl.setTheme(theme);
   }
   applyTheme(localStorage.getItem("forge_theme") || "dark");
   $("btn-theme").onclick = () => {
@@ -54,8 +52,6 @@
   let planGate = true;
   let editMode = false;
   let dirtyFiles = new Set();
-  let termHistory = [];
-  let termHistIdx = -1;
   let parallelById = new Map();
   let overlayTimer = null;
   const MAX_HIGHLIGHT_LINES = 4000;
@@ -569,138 +565,25 @@
     renderTree($("file-filter").value);
   }
 
-  // Collapsible Per-File Diff Viewer (GitHub / Zed / Cursor calm style)
+  // Collapsible Per-File Diff Viewer (delegated to forge/web/static/diff_view.js)
   function renderDiff() {
-    const box = $("diff-list");
-    box.innerHTML = "";
-    renderTabs();
-    const totalAdds = lastDiffHunks.reduce((a, h) => a + h.lines.filter((l) => l.startsWith("+") && !l.startsWith("+++")).length, 0);
-    const totalDels = lastDiffHunks.reduce((a, h) => a + h.lines.filter((l) => l.startsWith("-") && !l.startsWith("---")).length, 0);
-    $("diff-summary").innerHTML = lastDiffHunks.length
-      ? `${lastDiffHunks.length} hunk${lastDiffHunks.length === 1 ? "" : "s"} · <span style="color:var(--ok)">+${totalAdds}</span> <span style="color:var(--err)">−${totalDels}</span>`
-      : "Working tree clean";
-
-    if (!lastDiffHunks.length) {
-      box.innerHTML = `<div class="empty-editor"><div class="empty-glyph">${Icons.svg("check", 32)}</div><span class="muted">No unstaged diff hunks.</span></div>`;
-      return;
-    }
-
-    const byFile = new Map();
-    lastDiffHunks.forEach((h) => {
-      if (!byFile.has(h.path)) byFile.set(h.path, []);
-      byFile.get(h.path).push(h);
+    window.ForgeDiff.renderDiff({
+      box: $("diff-list"),
+      summaryEl: $("diff-summary"),
+      hunks: lastDiffHunks,
+      diffMode,
+      collapsedFiles: collapsedDiffFiles,
+      Icons,
+      Render,
+      api,
+      toast,
+      onRenderTabs: renderTabs,
+      onMutated: (fpath) => {
+        fileCache.delete(fpath);
+        refreshDiff();
+        refreshGit();
+      },
     });
-
-    for (const [fpath, hunks] of byFile.entries()) {
-      const adds = hunks.reduce((a, h) => a + h.lines.filter((l) => l.startsWith("+") && !l.startsWith("+++")).length, 0);
-      const dels = hunks.reduce((a, h) => a + h.lines.filter((l) => l.startsWith("-") && !l.startsWith("---")).length, 0);
-      const fileCard = document.createElement("div");
-      const collapsed = collapsedDiffFiles.has(fpath);
-      fileCard.className = `diff-file ${collapsed ? "collapsed" : ""}`;
-
-      const fhead = document.createElement("div");
-      fhead.className = "diff-file-head";
-      fhead.innerHTML =
-        `<span class="tree-chev">${Icons.svg(collapsed ? "chevronRight" : "chevronDown", 11)}</span>` +
-        `${Icons.fileIcon(fpath, 14)}` +
-        `<span class="diff-file-path">${Render.esc(fpath)}</span>` +
-        `<span class="diff-stat"><span class="p">+${adds}</span><span class="m">−${dels}</span></span>`;
-      fhead.onclick = () => {
-        if (collapsedDiffFiles.has(fpath)) collapsedDiffFiles.delete(fpath);
-        else collapsedDiffFiles.add(fpath);
-        renderDiff();
-      };
-      fileCard.appendChild(fhead);
-
-      const fbody = document.createElement("div");
-      fbody.className = "diff-file-body";
-      hunks.forEach((h) => {
-        const hb = document.createElement("div");
-        hb.className = "hunk-block";
-        const hbar = document.createElement("div");
-        hbar.className = "hunk-bar";
-        hbar.innerHTML = `<span>${h.untracked ? `<span class="pill-mini ok" style="margin-right:6px">NEW</span>` : ""}${Render.esc(h.header)}</span>`;
-        const btns = document.createElement("div");
-        btns.className = "row";
-        const acc = document.createElement("button");
-        acc.className = "btn sm ghost";
-        acc.style.color = "var(--ok)";
-        acc.textContent = h.untracked ? "Stage" : "Accept";
-        acc.onclick = async () => {
-          const r = await api("/api/git/hunk", { method: "POST", body: JSON.stringify({ id: h.id, reverse: false }) });
-          toast(r.data.ok ? "Hunk staged" : (r.data.output || r.data.error));
-          fileCache.delete(h.path);
-          refreshDiff(); refreshGit();
-        };
-        const rej = document.createElement("button");
-        rej.className = "btn sm ghost";
-        rej.style.color = "var(--err)";
-        rej.textContent = h.untracked ? "Delete" : "Reject";
-        rej.onclick = async () => {
-          if (h.untracked && !confirm(`Delete untracked file ${h.path}?`)) return;
-          const r = await api("/api/git/hunk", { method: "POST", body: JSON.stringify({ id: h.id, reverse: true }) });
-          toast(r.data.ok ? (h.untracked ? "Deleted" : "Hunk reverted") : (r.data.output || r.data.error));
-          fileCache.delete(h.path);
-          refreshDiff(); refreshGit();
-        };
-        btns.append(acc, rej);
-        hbar.appendChild(btns);
-        hb.appendChild(hbar);
-
-        const m = h.header.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/);
-        let oldNo = m ? Number(m[1]) : 1;
-        let newNo = m ? Number(m[2]) : 1;
-
-        if (diffMode === "unified") {
-          const sc = document.createElement("div");
-          sc.className = "hunk-scroll";
-          const tbl = document.createElement("table");
-          tbl.className = "u-diff";
-          tbl.innerHTML = h.lines
-            .map((ln) => {
-              if (ln.startsWith("+")) return `<tr class="add"><td class="ln"></td><td class="ln">${newNo++}</td><td>${Render.esc(ln)}</td></tr>`;
-              if (ln.startsWith("-")) return `<tr class="del"><td class="ln">${oldNo++}</td><td class="ln"></td><td>${Render.esc(ln)}</td></tr>`;
-              return `<tr><td class="ln">${oldNo++}</td><td class="ln">${newNo++}</td><td>${Render.esc(ln)}</td></tr>`;
-            })
-            .join("");
-          sc.appendChild(tbl);
-          hb.appendChild(sc);
-        } else {
-          const sc = document.createElement("div");
-          sc.className = "hunk-scroll";
-          const tbl = document.createElement("table");
-          tbl.className = "sbs-tbl";
-          const lefts = [];
-          const rights = [];
-          h.lines.forEach((ln) => {
-            if (ln.startsWith("-")) lefts.push({ cls: "del", ln: oldNo++, txt: ln.slice(1) });
-            else if (ln.startsWith("+")) rights.push({ cls: "add", ln: newNo++, txt: ln.slice(1) });
-            else {
-              while (lefts.length < rights.length) lefts.push({ cls: "emp", ln: "", txt: "" });
-              while (rights.length < lefts.length) rights.push({ cls: "emp", ln: "", txt: "" });
-              lefts.push({ cls: "", ln: oldNo++, txt: ln.slice(1) });
-              rights.push({ cls: "", ln: newNo++, txt: ln.slice(1) });
-            }
-          });
-          while (lefts.length < rights.length) lefts.push({ cls: "emp", ln: "", txt: "" });
-          while (rights.length < lefts.length) rights.push({ cls: "emp", ln: "", txt: "" });
-          tbl.innerHTML = lefts
-            .map((l, i) => {
-              const r = rights[i];
-              return `<tr>` +
-                `<td class="l ${l.cls}"><div class="sbs-row"><span class="sbs-ln">${l.ln}</span><span class="sbs-tx">${Render.esc(l.txt)}</span></div></td>` +
-                `<td class="${r.cls}"><div class="sbs-row"><span class="sbs-ln">${r.ln}</span><span class="sbs-tx">${Render.esc(r.txt)}</span></div></td>` +
-                `</tr>`;
-            })
-            .join("");
-          sc.appendChild(tbl);
-          hb.appendChild(sc);
-        }
-        fbody.appendChild(hb);
-      });
-      fileCard.appendChild(fbody);
-      box.appendChild(fileCard);
-    }
   }
 
   async function refreshDiff() {
@@ -1358,157 +1241,8 @@
     toast("Saved rules & memory.");
   };
 
-  // Terminal (Policy-gated + optional interactive VT100 PTY via offline xterm.js)
-  const useXterm = () => Boolean(window.ForgeXterm);
-  const stopPTYPoll = () => {
-    if (ptyPollTimer) { clearInterval(ptyPollTimer); ptyPollTimer = null; }
-  };
-  const fitAndResizePTY = () => {
-    if (!xtermInst || termMode !== "pty" || $("terminal-drawer").classList.contains("hidden")) return;
-    const dims = xtermInst.fit();
-    api("/api/pty/resize", { method: "POST", body: JSON.stringify(dims) });
-  };
-  const ensureXterm = () => {
-    if (!useXterm()) return null;
-    if (!xtermInst) {
-      xtermInst = window.ForgeXterm.createTerminal($("pty-xterm-host"), {
-        theme: document.documentElement.getAttribute("data-theme") || "dark",
-        onData: (data) => {
-          if (termMode === "pty") {
-            api("/api/pty/write", { method: "POST", body: JSON.stringify({ data }) });
-          }
-        },
-      });
-    }
-    return xtermInst;
-  };
-  const syncTermUI = (mode) => {
-    const isPty = mode === "pty";
-    const xtermActive = isPty && useXterm();
-    $("term-mode-policy").classList.toggle("active", !isPty);
-    $("term-mode-pty").classList.toggle("active", isPty);
-    $("btn-pty-ctrlc").classList.toggle("hidden", !isPty);
-    $("btn-pty-stop").classList.toggle("hidden", !isPty);
-    $("term-output").classList.toggle("hidden", xtermActive);
-    $("term-bar").classList.toggle("hidden", xtermActive);
-    $("pty-xterm-host").classList.toggle("hidden", !xtermActive);
-  };
-  const pollPTY = async () => {
-    const rawFlag = useXterm() ? "1" : "0";
-    const { ok, data } = await api(`/api/pty/read?raw=${rawFlag}`);
-    if (!ok) return;
-    if (data.output) {
-      if (xtermInst && useXterm()) {
-        xtermInst.write(data.output);
-      } else {
-        const out = $("term-output");
-        out.textContent += data.output;
-        out.scrollTop = out.scrollHeight;
-      }
-    }
-  };
-  const setTermMode = async (mode) => {
-    termMode = mode;
-    syncTermUI(mode);
-    if (mode === "pty") {
-      const inst = ensureXterm();
-      const dims = inst ? inst.fit() : { cols: 120, rows: 30 };
-      const r = await api("/api/pty/start", { method: "POST", body: JSON.stringify(dims) });
-      if (!r.ok) {
-        const msg = `[pty unavailable] ${r.data.error || "failed"}`;
-        if (inst) inst.write(`\r\n${msg}\r\n`);
-        else { $("term-output").textContent += `\n${msg}\n`; }
-        setTermMode("policy");
-        return;
-      }
-      if (inst) {
-        inst.focus();
-        setTimeout(fitAndResizePTY, 60);
-      } else {
-        $("term-output").textContent += `\n[interactive PTY active]\n`;
-        $("term-output").scrollTop = $("term-output").scrollHeight;
-      }
-      stopPTYPoll();
-      ptyPollTimer = setInterval(pollPTY, useXterm() ? 80 : 220);
-      pollPTY();
-    } else {
-      stopPTYPoll();
-    }
-  };
-  window.addEventListener("resize", fitAndResizePTY);
-  $("term-mode-policy").onclick = () => setTermMode("policy");
-  $("term-mode-pty").onclick = () => setTermMode("pty");
-  $("btn-pty-ctrlc").onclick = () => api("/api/pty/write", { method: "POST", body: JSON.stringify({ data: "\x03" }) });
-  $("btn-pty-stop").onclick = async () => {
-    stopPTYPoll();
-    await api("/api/pty/stop", { method: "POST" });
-    if (xtermInst) xtermInst.write("\r\n[PTY stopped]\r\n");
-    else $("term-output").textContent += "\n[PTY stopped]\n";
-    setTermMode("policy");
-  };
-  $("btn-terminal").onclick = () => {
-    const hidden = $("terminal-drawer").classList.toggle("hidden");
-    $("btn-terminal").classList.toggle("active", !hidden);
-    if (!hidden) {
-      if (termMode === "pty" && xtermInst) {
-        fitAndResizePTY();
-        xtermInst.focus();
-        if (!ptyPollTimer) ptyPollTimer = setInterval(pollPTY, 80);
-      } else {
-        $("term-input").focus();
-        if (termMode === "pty" && !ptyPollTimer) ptyPollTimer = setInterval(pollPTY, 220);
-      }
-    } else {
-      stopPTYPoll();
-    }
-  };
-  $("btn-close-terminal").onclick = () => {
-    stopPTYPoll();
-    $("terminal-drawer").classList.add("hidden");
-    $("btn-terminal").classList.remove("active");
-  };
-  $("btn-clear-terminal").onclick = () => {
-    if (termMode === "pty" && xtermInst) xtermInst.clear();
-    else $("term-output").textContent = "";
-  };
-  const runTerm = async () => {
-    const cmd = $("term-input").value.trim();
-    if (!cmd) return;
-    termHistory.push(cmd);
-    termHistIdx = termHistory.length;
-    $("term-input").value = "";
-    const out = $("term-output");
-    if (termMode === "pty") {
-      const r = await api("/api/pty/write", { method: "POST", body: JSON.stringify({ data: cmd + "\r" }) });
-      if (!r.ok) {
-        out.textContent += `\n[pty error] ${r.data.error || "write failed"}\n`;
-        out.scrollTop = out.scrollHeight;
-      }
-      setTimeout(pollPTY, 120);
-      return;
-    }
-    out.textContent += `\n${$("term-cwd").textContent} ❯ ${cmd}\n`;
-    const r = await api("/api/terminal", { method: "POST", body: JSON.stringify({ command: cmd }) });
-    if (r.data.cwd) $("term-cwd").textContent = r.data.cwd;
-    out.textContent += r.data.execution
-      ? (r.data.execution.combined_tail || `(exit ${r.data.execution.exit_code})`) + "\n"
-      : `[blocked] ${r.data.error}\n`;
-    out.scrollTop = out.scrollHeight;
-  };
-  $("btn-term-run").onclick = runTerm;
-  $("term-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { runTerm(); return; }
-    if (e.key === "ArrowUp" && termHistory.length) {
-      e.preventDefault();
-      termHistIdx = Math.max(0, termHistIdx - 1);
-      $("term-input").value = termHistory[termHistIdx] || "";
-    }
-    if (e.key === "ArrowDown" && termHistory.length) {
-      e.preventDefault();
-      termHistIdx = Math.min(termHistory.length, termHistIdx + 1);
-      $("term-input").value = termHistory[termHistIdx] || "";
-    }
-  });
+  // Terminal (delegated to forge/web/static/terminal_ui.js)
+  terminalCtrl = window.ForgeTerminal.initTerminal($, api);
 
   // Settings
   const loadProviderStatus = async () => {
@@ -1583,6 +1317,14 @@
   });
 
   // Boot
+  if (window.innerWidth <= 640) {
+    $("sidebar").classList.add("hidden");
+    $("split-left").classList.add("hidden");
+    $("btn-toggle-side").classList.remove("active");
+    $("agent-panel").classList.add("hidden");
+    $("split-right").classList.add("hidden");
+    $("btn-toggle-agent").classList.remove("active");
+  }
   loadStatus();
   loadFiles();
   refreshGit();

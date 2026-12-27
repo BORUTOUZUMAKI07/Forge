@@ -580,7 +580,7 @@ kbd {
 }
 .verify-input::placeholder { color: var(--text-faint); }
 
-.composer-bar { display: flex; align-items: center; gap: 4px; margin-top: 8px; }
+.composer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-top: 8px; }
 .pill-btn {
   display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px;
   border: none; border-radius: 5px; background: transparent; color: var(--text-muted);
@@ -730,4 +730,34 @@ kbd {
   .titlebar { grid-template-columns: auto 1fr auto; }
   .sidebar { width: 200px; min-width: 165px; }
   .agent-panel { width: 310px; min-width: 270px; }
+}
+
+@media (max-width: 900px) {
+  .titlebar { grid-template-columns: auto 1fr auto; gap: 6px; padding: 0 6px; }
+  .tb-repo { max-width: 96px; }
+  .cmd-bar { min-width: 0; }
+  .cmd-bar kbd { display: none; }
+  .sidebar { width: 175px; min-width: 130px; }
+  .center { min-width: 0; }
+  .agent-panel { width: 260px; min-width: 210px; }
+}
+
+@media (max-width: 640px) {
+  .titlebar { grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px; padding: 0 4px; }
+  .tb-sep, .tb-repo, .tb-branch, .cmd-bar kbd { display: none; }
+  .brand { padding: 0 4px; font-size: 12px; }
+  .cmd-bar { padding: 0 6px; font-size: 11px; }
+  .rail { width: 36px; flex: 0 0 36px; }
+  .splitter { display: none; }
+  .sidebar {
+    position: fixed; left: 36px; top: 36px; bottom: 22px; width: min(260px, calc(100vw - 36px));
+    min-width: 0; z-index: 42; box-shadow: var(--shadow-menu);
+  }
+  .agent-panel {
+    position: fixed; right: 0; top: 36px; bottom: 22px; width: min(360px, calc(100vw - 36px));
+    min-width: 0; z-index: 41; box-shadow: var(--shadow-menu);
+  }
+  .center { flex: 1 1 auto; min-width: 0; }
+  .settings-body { grid-template-columns: 1fr; }
+  .settings-nav { flex-direction: row; border-right: none; border-bottom: 1px solid var(--line); overflow-x: auto; }
 }

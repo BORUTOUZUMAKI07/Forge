@@ -6,7 +6,6 @@ from typing import Any
 
 from forge.tools.base import Tool, ToolContext
 from forge.tools.browser_check import BrowserCheckTool
-from forge.tools.extra import AskUserTool, GlobFilesTool, TodoTool
 from forge.tools.fs import ListFilesTool, ReadFileTool, WriteFileTool
 from forge.tools.git_tools import GetRepoMapTool, GitDiffTool, GitRestoreTool, GitStatusTool
 from forge.tools.index_tools import (
@@ -22,6 +21,7 @@ from forge.tools.subagent_tool import DelegateSubagentTool
 from forge.tools.symbols import GetDiagnosticsTool, GetSymbolsTool
 from forge.tools.web_fetch import WebFetchTool
 from forge.tools.web_search import WebSearchTool
+from forge.tools.workspace_tools import AskUserTool, GlobFilesTool, TodoTool
 from forge.types import ToolResult
 
 

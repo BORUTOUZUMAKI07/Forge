@@ -82,6 +82,7 @@ ignore = ["E501"]
 [tool.ruff.lint.per-file-ignores]
 "src/forge/cli.py" = ["B008"]
 "src/forge/cli_mcp.py" = ["B008"]
+"src/forge/cli_workbench.py" = ["B008"]
 
 [tool.mypy]
 python_version = "3.12"

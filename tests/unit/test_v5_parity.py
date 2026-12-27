@@ -38,8 +38,8 @@ from forge.safety.workspace import WorkspaceJail
 from forge.store.db import ForgeStore
 from forge.store.traces import TraceWriter
 from forge.tools.base import ToolContext
-from forge.tools.extra import AskUserTool, GlobFilesTool, TodoTool
 from forge.tools.registry import build_default_registry
+from forge.tools.workspace_tools import AskUserTool, GlobFilesTool, TodoTool
 from forge.types import Message, RunMode
 
 runner = CliRunner()
