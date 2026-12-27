@@ -217,10 +217,13 @@ def _mount_configured_mcp(
     all_tools = [name for names in manager.mounted_tools.values() for name in names]
     if all_tools:
         console.print(
-            f"[cyan]Mounted {len(all_tools)} MCP capability tool(s):[/cyan] {', '.join(all_tools)}"
+            f"[cyan]Mounted {len(all_tools)} MCP capability tool(s):[/cyan] "
+            + escape(", ".join(all_tools))
         )
     for name, err in manager.last_errors.items():
-        console.print(f"[yellow]MCP server '{name}' unavailable:[/yellow] {redact_text(err)}")
+        console.print(
+            f"[yellow]MCP server '{escape(name)}' unavailable:[/yellow] {escape(redact_text(err))}"
+        )
     return manager
 
 
@@ -232,7 +235,7 @@ def _load_or_exit(
     try:
         return load_config(overrides=overrides, repo_root=repo_root)
     except ConfigError as exc:
-        console.print(f"[bold red]Config error:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]Config error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
 
 
@@ -261,7 +264,7 @@ def followup(
         repo_root=repo_root,
     )
     if not repo_root.is_dir():
-        console.print(f"[bold red]Repo directory not found:[/bold red] {repo_root}")
+        console.print(f"[bold red]Repo directory not found:[/bold red] {escape(str(repo_root))}")
         raise typer.Exit(code=5)
     forge_dir = resolve_forge_dir(repo_root, config)
     configure_logging(log_file=forge_dir / "forge.log")
@@ -281,10 +284,10 @@ def followup(
             verify_command=verify,
         )
     except (ConfigError, PolicyError) as exc:
-        console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
     except ForgeError as exc:
-        console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+        console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=exc.exit_code) from exc
     finally:
         runner.close()
@@ -366,27 +369,30 @@ def doctor(
 
     # Provider config (never print secret values)
     gw = build_gateway(config)
-    configured = gw.configured_providers()
-    if configured:
-        add_check("Configured providers", "OK", ", ".join(configured))
-    else:
-        add_check(
-            "Configured providers",
-            "WARN",
-            "none (set GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or OLLAMA_MODEL in .env)",
-        )
+    try:
+        configured = gw.configured_providers()
+        if configured:
+            add_check("Configured providers", "OK", ", ".join(configured))
+        else:
+            add_check(
+                "Configured providers",
+                "WARN",
+                "none (set GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or OLLAMA_MODEL in .env)",
+            )
 
-    # Lightweight connectivity checks
-    if check_connectivity:
-        for name in config.provider_order:
-            prov = gw.providers.get(name)
-            if prov is None:
-                continue
-            if not prov.is_configured() and name != "ollama":
-                add_check(f"Provider: {name}", "SKIP", "key not set")
-                continue
-            ok, msg = prov.healthcheck(timeout_seconds=3.0)
-            add_check(f"Provider: {name}", "OK" if ok else "WARN", msg)
+        # Lightweight connectivity checks
+        if check_connectivity:
+            for name in config.provider_order:
+                prov = gw.providers.get(name)
+                if prov is None:
+                    continue
+                if not prov.is_configured() and name != "ollama":
+                    add_check(f"Provider: {name}", "SKIP", "key not set")
+                    continue
+                ok, msg = prov.healthcheck(timeout_seconds=3.0)
+                add_check(f"Provider: {name}", "OK" if ok else "WARN", msg)
+    finally:
+        gw.close()
 
     # .env hygiene check
     env_file = repo_root / ".env"

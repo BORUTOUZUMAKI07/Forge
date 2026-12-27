@@ -335,7 +335,13 @@ class PermissionEngine:
             pat_low = pat.lower()
             if act != "shell":
                 pat_low = self._normalize_resource(pat, is_path=is_path).lower() or pat_low
-            is_exact = pat_low == res_low
+            is_exact = pat_low == res_low or (
+                act == "read"
+                and rule.effect == "allow"
+                and rule.source.startswith("builtin:")
+                and "/" not in pat_low
+                and res_low.endswith(f"/{pat_low}")
+            )
             if is_exact and rule.effect == "allow" and rule.source.startswith("builtin:"):
                 builtin_exact_allow = rule
             elif fnmatch.fnmatch(res_low, pat_low) or (

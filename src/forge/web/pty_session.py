@@ -59,13 +59,13 @@ class InteractivePTYSession:
                     from winpty import PtyProcess
 
                     shell = shutil.which("powershell.exe") or shutil.which("cmd.exe") or "cmd.exe"
-                    spawn_cmd = (
-                        f"{shell} -NoLogo -NoProfile"
+                    spawn_argv = (
+                        [shell, "-NoLogo", "-NoProfile"]
                         if shell.lower().endswith("powershell.exe")
-                        else shell
+                        else [shell]
                     )
                     self._proc = PtyProcess.spawn(
-                        spawn_cmd,
+                        spawn_argv,
                         cwd=str(self.cwd),
                         dimensions=(self.rows, self.cols),
                     )
@@ -109,14 +109,25 @@ class InteractivePTYSession:
         with self._lock:
             self._buffer += chunk
             if len(self._buffer) > _MAX_SCROLLBACK:
-                self._buffer = self._buffer[-_MAX_SCROLLBACK:]
+                tail = self._buffer[-_MAX_SCROLLBACK:]
+                # Avoid slicing inside an ANSI CSI/OSC escape sequence at the buffer head.
+                esc_pos = tail.find("\x1b")
+                nl_pos = tail.find("\n")
+                if nl_pos != -1 and (esc_pos == -1 or nl_pos < esc_pos) and nl_pos < 256:
+                    tail = tail[nl_pos + 1 :]
+                self._buffer = tail
 
     def _read_loop(self) -> None:
         try:
             if sys.platform == "win32":
-                while self.is_alive and self._proc is not None:
+                while True:
+                    with self._lock:
+                        alive = not self._closed
+                        proc = self._proc
+                    if not alive or proc is None:
+                        break
                     try:
-                        data = self._proc.read(4096)
+                        data = proc.read(4096)
                     except EOFError:
                         break
                     except Exception:

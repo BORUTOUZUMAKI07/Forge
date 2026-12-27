@@ -251,26 +251,41 @@ def refresh_access_token(
 
 def save_mcp_token(token_path: Path, server_name: str, token_data: dict[str, Any]) -> None:
     """Persist an MCP OAuth token bundle locally inside `.forge/mcp_tokens.json`."""
-    store: dict[str, Any] = {}
-    if token_path.is_file():
-        try:
-            loaded = json.loads(token_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ConfigError(
-                f"Existing MCP token file {token_path} is corrupted and was not overwritten: {exc}"
-            ) from exc
-        if isinstance(loaded, dict):
-            store = loaded
-    expires_in = token_data.get("expires_in")
-    expires_at: float | None = None
-    if not isinstance(expires_in, bool) and isinstance(expires_in, int | float) and expires_in > 0:
-        expires_at = time.time() + float(expires_in)
-    store[server_name] = {
-        "access_token": str(token_data.get("access_token", "")),
-        "token_type": str(token_data.get("token_type", "Bearer")),
-        "scope": str(token_data.get("scope", "")),
-        "expires_in": expires_in,
-        "expires_at": expires_at,
-        "refresh_token": token_data.get("refresh_token"),
-    }
-    atomic_write_text(token_path, json.dumps(store, indent=2))
+    import contextlib
+    import os
+
+    from forge.store.lock import FileLock
+
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = token_path.parent / ".mcp_tokens.lock"
+    with FileLock(lock_path, timeout_seconds=5.0):
+        store: dict[str, Any] = {}
+        if token_path.is_file():
+            try:
+                loaded = json.loads(token_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ConfigError(
+                    f"Existing MCP token file {token_path} is corrupted and was not overwritten: {exc}"
+                ) from exc
+            if isinstance(loaded, dict):
+                store = loaded
+        expires_in = token_data.get("expires_in")
+        expires_at: float | None = None
+        if (
+            not isinstance(expires_in, bool)
+            and isinstance(expires_in, int | float)
+            and expires_in > 0
+        ):
+            expires_at = time.time() + float(expires_in)
+        store[server_name] = {
+            "access_token": str(token_data.get("access_token", "")),
+            "token_type": str(token_data.get("token_type", "Bearer")),
+            "scope": str(token_data.get("scope", "")),
+            "expires_in": expires_in,
+            "expires_at": expires_at,
+            "refresh_token": token_data.get("refresh_token"),
+        }
+        atomic_write_text(token_path, json.dumps(store, indent=2))
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(token_path, 0o600)

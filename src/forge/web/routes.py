@@ -46,16 +46,11 @@ def dispatch_api_get(ws: WorkbenchState, path: str, query: dict[str, list[str]])
     repo = ws.repo_root
 
     if path == "/api/status":
+        snap = ws.snapshot_status()
         return HTTPStatus.OK, {
-            "running": ws.is_running(),
-            "parallel_running": ws.is_parallel_running(),
-            "parallel_results": list(ws._parallel_results),
-            "chat_turns": len(ws._chat_turns),
-            "last_session_id": ws._last_session_id,
+            **snap,
             "settings": read_safe_env_status(repo),
-            "pending_plan": ws._pending_plan,
             "pending_approval": ws.approvals.current(),
-            "last_verdict": ws._last_verdict,
             "recent_events": ws.hub.recent(60),
         }
     if path == "/api/files":
@@ -114,10 +109,7 @@ def dispatch_api_get(ws: WorkbenchState, path: str, query: dict[str, list[str]])
         q_text = (query.get("q", [""])[0] or "").strip()
         return HTTPStatus.OK, {"results": ws.semantic_search(q_text) if q_text else []}
     if path == "/api/parallel/status":
-        return HTTPStatus.OK, {
-            "running": ws.is_parallel_running(),
-            "results": list(ws._parallel_results),
-        }
+        return HTTPStatus.OK, ws.snapshot_parallel_status()
     if path == "/api/sessions":
         cfg = load_config(repo_root=repo)
         db_path = resolve_forge_dir(repo, cfg) / "state.db"
@@ -151,10 +143,10 @@ def dispatch_api_get(ws: WorkbenchState, path: str, query: dict[str, list[str]])
         rules_file = repo / "AGENTS.md"
         mem_file = resolve_forge_dir(repo, load_config(repo_root=repo)) / "memory.md"
         return HTTPStatus.OK, {
-            "agents_md": rules_file.read_text(encoding="utf-8", errors="replace")
+            "agents_md": redact_text(rules_file.read_text(encoding="utf-8", errors="replace"))
             if rules_file.is_file()
             else "",
-            "memory_md": mem_file.read_text(encoding="utf-8", errors="replace")
+            "memory_md": redact_text(mem_file.read_text(encoding="utf-8", errors="replace"))
             if mem_file.is_file()
             else "",
         }
@@ -212,6 +204,16 @@ def dispatch_api_post(ws: WorkbenchState, path: str, body: dict[str, Any]) -> tu
         task = str(body.get("task") or "").strip()
         if not task:
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Task is required."}
+        raw_refs = body.get("context_refs")
+        if raw_refs is None:
+            context_refs: list[str] = []
+        elif isinstance(raw_refs, list):
+            context_refs = [str(r) for r in raw_refs]
+        else:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error": "context_refs must be a list of paths.",
+            }
         ok, msg = ws.start_run(
             task=task,
             mode=str(body.get("mode") or "edit"),
@@ -219,7 +221,7 @@ def dispatch_api_post(ws: WorkbenchState, path: str, body: dict[str, Any]) -> tu
             verify_command=str(body.get("verify_command") or ""),
             approve_plan=bool(body.get("approve_plan", True)),
             plan_only=bool(body.get("plan_only", False)),
-            context_refs=list(body.get("context_refs") or []),
+            context_refs=context_refs,
             continue_chat=bool(body.get("continue_chat", True)),
         )
         return (HTTPStatus.OK if ok else HTTPStatus.CONFLICT), {"ok": ok, "message": msg}
@@ -231,6 +233,8 @@ def dispatch_api_post(ws: WorkbenchState, path: str, body: dict[str, Any]) -> tu
         return HTTPStatus.OK, {"ok": ws.steer(instruction) if instruction else False}
     if path == "/api/cancel":
         return HTTPStatus.OK, {"ok": ws.cancel()}
+    if path == "/api/parallel/cancel":
+        return HTTPStatus.OK, {"ok": ws.cancel_parallel()}
     if path == "/api/plan/decision":
         raw_steps = body.get("steps")
         steps = [str(s) for s in raw_steps] if isinstance(raw_steps, list) else None
@@ -285,7 +289,14 @@ def dispatch_api_post(ws: WorkbenchState, path: str, body: dict[str, Any]) -> tu
             atomic_write_text(fdir / "memory.md", redact_text(content))
         return HTTPStatus.OK, {"ok": True}
     if path == "/api/settings":
-        res = update_local_env(repo, body.get("values") or {})
+        raw_values = body.get("values")
+        if raw_values is None:
+            raw_values = {}
+        if not isinstance(raw_values, dict):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "values must be a JSON object."}
+        res = update_local_env(repo, raw_values)
+        if res.get("ok"):
+            ws.invalidate_gateway()
         return (HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST), res
     if path == "/api/ide/rename":
         res = ws.ide_rename(

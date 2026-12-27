@@ -35,6 +35,34 @@ from forge.gateway.tools import (
 from forge.types import Message, ModelResponse
 
 
+def _aggregate_error_kind(
+    errors_meta: list[tuple[str, int | None, bool]],
+) -> tuple[str, int | None]:
+    """Return `(error_kind, status_code)` distinguishing permanent failures from outages."""
+    availability_kinds = {
+        "rate_limit",
+        "quota",
+        "server_error",
+        "not_found",
+        "model_not_found",
+        "provider_unavailable",
+        "timeout",
+        "connection_error",
+    }
+    if not errors_meta:
+        return "provider_unavailable", None
+    if any(
+        kind in availability_kinds
+        or retryable
+        or (status is not None and (status == 429 or status >= 500))
+        for kind, status, retryable in errors_meta
+    ):
+        return "provider_unavailable", None
+    # All failures were non-availability (e.g. auth 401/403, 400, 413); preserve the first specific kind.
+    first_kind, first_status, _ = errors_meta[0]
+    return (first_kind if first_kind and first_kind != "unknown" else "http_error"), first_status
+
+
 def _default_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
@@ -379,6 +407,7 @@ class ModelGateway:
         temp = self.temperature if temperature is None else temperature
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
         errors: list[str] = []
+        errors_meta: list[tuple[str, int | None, bool]] = []
         prior_partial_emitted = False
 
         tool_overhead = count_tokens_estimate(_json.dumps(tool_specs)) if tool_specs else 0
@@ -391,6 +420,7 @@ class ModelGateway:
                         f"{provider.name}({chosen_model}): provider unavailable, "
                         f"cooldown {remaining:.0f}s" + (f" ({reason})" if reason else "")
                     )
+                    errors_meta.append((reason or "provider_unavailable", None, True))
                     continue
             provider_messages = safe_messages
             shrunk_for_provider = False
@@ -453,6 +483,7 @@ class ModelGateway:
                     errors.append(
                         f"{provider.name}({chosen_model}): {_compact_provider_error(exc)}"
                     )
+                    errors_meta.append((exc.error_kind, exc.status_code, exc.retryable))
                     if (
                         (exc.status_code == 413 or exc.error_kind == "request_too_large")
                         and not shrunk_for_provider
@@ -487,11 +518,13 @@ class ModelGateway:
                     self._record_failure(exc, provider.name, chosen_model, retries_exhausted=True)
                     break
 
+        agg_kind, agg_status = _aggregate_error_kind(errors_meta)
         raise ProviderError(
             "All tool-capable providers failed: " + " | ".join(errors),
             provider="router",
+            status_code=agg_status,
             retryable=False,
-            error_kind="provider_unavailable",
+            error_kind=agg_kind,
             hint="Run `forge doctor` to inspect provider connectivity and keys.",
         )
 
@@ -531,6 +564,7 @@ class ModelGateway:
         temp = self.temperature if temperature is None else temperature
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
         errors: list[str] = []
+        errors_meta: list[tuple[str, int | None, bool]] = []
         prior_partial_emitted = False
 
         for idx, provider in enumerate(candidates):
@@ -542,6 +576,7 @@ class ModelGateway:
                         f"{provider.name}({chosen_model}): provider unavailable, "
                         f"cooldown {remaining:.0f}s" + (f" ({reason})" if reason else "")
                     )
+                    errors_meta.append((reason or "provider_unavailable", None, True))
                     continue
             if self.cache is not None:
                 cached = self.cache.get(
@@ -613,6 +648,7 @@ class ModelGateway:
                     errors.append(
                         f"{provider.name}({chosen_model}): {_compact_provider_error(exc)}"
                     )
+                    errors_meta.append((exc.error_kind, exc.status_code, exc.retryable))
                     if (
                         (exc.status_code == 413 or exc.error_kind == "request_too_large")
                         and not shrunk_for_provider
@@ -648,11 +684,13 @@ class ModelGateway:
                     self._record_failure(exc, provider.name, chosen_model, retries_exhausted=True)
                     break
 
+        agg_kind, agg_status = _aggregate_error_kind(errors_meta)
         raise ProviderError(
             "All configured providers failed: " + " | ".join(errors),
             provider="router",
+            status_code=agg_status,
             retryable=False,
-            error_kind="provider_unavailable",
+            error_kind=agg_kind,
             hint="Run `forge doctor` to inspect provider connectivity and keys.",
         )
 

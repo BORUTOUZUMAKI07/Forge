@@ -153,8 +153,10 @@ class TUISessionController:
         finally:
             with self._approval_lock:
                 self._approval_queues.pop(id(req), None)
-                if req in self.pending_approvals:
-                    self.pending_approvals.remove(req)
+                for idx, pending in enumerate(self.pending_approvals):
+                    if pending is req:
+                        del self.pending_approvals[idx]
+                        break
 
     def resolve_approval(self, decision: str) -> str:
         """Resolve the oldest pending approval: allow_once | allow_session | allow_project | deny."""

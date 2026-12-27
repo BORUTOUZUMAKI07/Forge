@@ -101,10 +101,18 @@ def _create_low_il_token(advapi32: Any, kernel32: Any) -> tuple[Any, Any, Any]:
         if not advapi32.ConvertStringSidToSidW(_LOW_INTEGRITY_SID, ctypes.byref(p_sid)):
             err = _win_last_error()
             raise ForgeError(f"Win32 ConvertStringSidToSidW failed (error {err}).")
-        tml = _TokenMandatoryLabel(_SidAndAttributes(p_sid, _SE_GROUP_INTEGRITY))
-        sid_len = advapi32.GetLengthSid(p_sid)
+        sid_len = int(advapi32.GetLengthSid(p_sid))
+        tml_size = ctypes.sizeof(_TokenMandatoryLabel)
+        # Allocate one contiguous buffer holding TOKEN_MANDATORY_LABEL followed by the SID bytes
+        # so SetTokenInformation never reads past the struct boundary.
+        info_buf = ctypes.create_string_buffer(tml_size + sid_len)
+        sid_dest_addr = ctypes.addressof(info_buf) + tml_size
+        ctypes.memmove(sid_dest_addr, p_sid, sid_len)
+        tml = _TokenMandatoryLabel.from_buffer(info_buf)
+        tml.Label.Sid = wintypes.LPVOID(sid_dest_addr)
+        tml.Label.Attributes = _SE_GROUP_INTEGRITY
         if not advapi32.SetTokenInformation(
-            h_restricted, _TOKEN_INTEGRITY_LEVEL, ctypes.byref(tml), ctypes.sizeof(tml) + sid_len
+            h_restricted, _TOKEN_INTEGRITY_LEVEL, info_buf, tml_size + sid_len
         ):
             err = _win_last_error()
             raise ForgeError(f"Win32 SetTokenInformation(LowIL) failed (error {err}).")
@@ -347,7 +355,11 @@ class WindowsRestrictedSandbox:
                     raise ForgeError(
                         f"Win32 CreateProcessAsUserW (Low-IL) failed (error {ctypes.get_last_error()})."
                     )
-                job.assign_pid(int(pi.dwProcessId))
+                try:
+                    job.assign_pid(int(pi.dwProcessId))
+                except Exception:
+                    kernel32.TerminateProcess(pi.hProcess, 1)
+                    raise
                 # Close child pipe ends in parent immediately so EOF triggers on child exit.
                 kernel32.CloseHandle(out_w)
                 out_w = wintypes.HANDLE()

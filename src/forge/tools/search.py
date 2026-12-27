@@ -81,10 +81,16 @@ def _search_with_rg(
 
     def _drain_err() -> None:
         assert proc.stderr is not None
+        kept = 0
         with contextlib.suppress(OSError, ValueError):
-            data = proc.stderr.read(8192)
-            if data:
-                err_buf.append(data)
+            while True:
+                data = proc.stderr.read(8192)
+                if not data:
+                    break
+                if kept < 8192:
+                    piece = data[: 8192 - kept]
+                    err_buf.append(piece)
+                    kept += len(piece)
 
     err_thread = threading.Thread(target=_drain_err, daemon=True)
     err_thread.start()

@@ -14,6 +14,8 @@ from forge.gateway.base import count_tokens_estimate
 from forge.safety.redact import redact_text
 from forge.types import Message, ModelResponse
 
+_MAX_SSE_TEXT_CHARS = 2_000_000
+
 
 def stream_openai_compatible(
     *,
@@ -32,10 +34,11 @@ def stream_openai_compatible(
     stream_payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
     start = time.perf_counter()
     own_client = client is None
-    active_client = httpx.Client(timeout=timeout_seconds) if own_client else client
+    active_client = httpx.Client(timeout=timeout_seconds, trust_env=False) if own_client else client
     assert active_client is not None
 
     chunks: list[str] = []
+    text_chars = 0
     model_used = chosen_model
     raw_id: str | None = None
     prompt_tokens = 0
@@ -87,6 +90,13 @@ def stream_openai_compatible(
                     delta = choices[0].get("delta") or {}
                     piece = delta.get("content")
                     if isinstance(piece, str) and piece:
+                        text_chars += len(piece)
+                        if text_chars > _MAX_SSE_TEXT_CHARS:
+                            raise ProviderError(
+                                f"{provider_name} streaming response exceeded {_MAX_SSE_TEXT_CHARS} chars.",
+                                provider=provider_name,
+                                retryable=False,
+                            )
                         chunks.append(piece)
                         if on_delta is not None:
                             on_delta(piece)
@@ -96,7 +106,11 @@ def stream_openai_compatible(
                     completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
                     total_tokens = int(usage.get("total_tokens") or total_tokens)
                     raw_cost = usage.get("cost")
-                    if isinstance(raw_cost, int | float):
+                    if (
+                        not isinstance(raw_cost, bool)
+                        and isinstance(raw_cost, int | float)
+                        and raw_cost >= 0
+                    ):
                         cost_usd = float(raw_cost)
     except (httpx.TransportError, httpx.DecodingError) as exc:
         raise ProviderError(
@@ -148,10 +162,11 @@ def stream_openai_with_tools(
     stream_payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
     start = time.perf_counter()
     own_client = client is None
-    active_client = httpx.Client(timeout=timeout_seconds) if own_client else client
+    active_client = httpx.Client(timeout=timeout_seconds, trust_env=False) if own_client else client
     assert active_client is not None
 
     chunks: list[str] = []
+    text_chars = 0
     assembled_calls: dict[int, dict[str, Any]] = {}
     model_used = chosen_model
     raw_id: str | None = None
@@ -202,6 +217,13 @@ def stream_openai_with_tools(
                     delta = choices[0].get("delta") or {}
                     piece = delta.get("content")
                     if isinstance(piece, str) and piece:
+                        text_chars += len(piece)
+                        if text_chars > _MAX_SSE_TEXT_CHARS:
+                            raise ProviderError(
+                                f"{provider_name} streaming response exceeded {_MAX_SSE_TEXT_CHARS} chars.",
+                                provider=provider_name,
+                                retryable=False,
+                            )
                         chunks.append(piece)
                         if on_delta is not None:
                             on_delta(piece)
@@ -220,7 +242,15 @@ def stream_openai_with_tools(
                             if fn.get("name"):
                                 slot["name_parts"].append(str(fn["name"]))
                             if fn.get("arguments"):
-                                slot["arg_parts"].append(str(fn["arguments"]))
+                                arg_piece = str(fn["arguments"])
+                                text_chars += len(arg_piece)
+                                if text_chars > _MAX_SSE_TEXT_CHARS:
+                                    raise ProviderError(
+                                        f"{provider_name} streaming tool response exceeded {_MAX_SSE_TEXT_CHARS} chars.",
+                                        provider=provider_name,
+                                        retryable=False,
+                                    )
+                                slot["arg_parts"].append(arg_piece)
                 usage = event.get("usage")
                 if isinstance(usage, dict):
                     prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)

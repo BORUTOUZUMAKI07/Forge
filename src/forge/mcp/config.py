@@ -92,6 +92,13 @@ def load_mcp_config(config_path: Path, *, include_disabled: bool = False) -> lis
             if isinstance(headers_raw, dict)
             else {}
         )
+        raw_env_allow = entry.get("env_allowlist", [])
+        if isinstance(raw_env_allow, str):
+            env_allow_items = [raw_env_allow]
+        elif isinstance(raw_env_allow, list):
+            env_allow_items = list(raw_env_allow)
+        else:
+            env_allow_items = []
         try:
             servers.append(
                 MCPServerConfig(
@@ -102,7 +109,7 @@ def load_mcp_config(config_path: Path, *, include_disabled: bool = False) -> lis
                     cwd=str(entry.get("cwd", ".")),
                     enabled=bool(entry.get("enabled", True)),
                     timeout_seconds=float(entry.get("timeout_seconds", 15.0)),
-                    env_allowlist=_filter_safe_env_allowlist(list(entry.get("env_allowlist", []))),
+                    env_allowlist=_filter_safe_env_allowlist(env_allow_items),
                 )
             )
         except ValueError as exc:

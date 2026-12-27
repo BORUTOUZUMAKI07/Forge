@@ -156,6 +156,7 @@ class OpenAIProvider(ModelProvider):
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
+        client, _ = self._get_client(timeout_seconds)
         return stream_openai_compatible(
             provider_name=self.name,
             url=f"{self._base_url}/chat/completions",
@@ -165,7 +166,7 @@ class OpenAIProvider(ModelProvider):
             chosen_model=chosen_model,
             timeout_seconds=timeout_seconds,
             on_delta=on_delta,
-            client=self._client,
+            client=client,
             raise_http_error=self._raise_http_error,
         )
 
@@ -186,6 +187,7 @@ class OpenAIProvider(ModelProvider):
                 retryable=False,
                 hint="Set OPENAI_API_KEY in .env or environment.",
             )
+        client, _ = self._get_client(timeout_seconds)
         return complete_openai_with_tools(
             provider_name=self.name,
             api_key=self._api_key,
@@ -196,7 +198,7 @@ class OpenAIProvider(ModelProvider):
             temperature=temperature,
             max_tokens=max_tokens,
             timeout_seconds=timeout_seconds,
-            client=self._client,
+            client=client,
             raise_http_error=self._raise_http_error,
         )
 
@@ -218,6 +220,7 @@ class OpenAIProvider(ModelProvider):
                 retryable=False,
                 hint="Set OPENAI_API_KEY in .env or environment.",
             )
+        client, _ = self._get_client(timeout_seconds)
         return stream_openai_provider_with_tools(
             provider_name=self.name,
             api_key=self._api_key,
@@ -229,7 +232,7 @@ class OpenAIProvider(ModelProvider):
             max_tokens=max_tokens,
             timeout_seconds=timeout_seconds,
             on_delta=on_delta,
-            client=self._client,
+            client=client,
             raise_http_error=self._raise_http_error,
         )
 

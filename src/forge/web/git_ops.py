@@ -11,6 +11,7 @@ from typing import Any
 from forge.safety.path_policy import is_protected_write_path, is_sensitive_read_path
 from forge.safety.redact import redact_text
 from forge.safety.workspace import WorkspaceJail
+from forge.tools.git_tools import _unquote_git_path
 from forge.tools.shell import build_sanitized_env
 
 _MAX_UNTRACKED_DIFF_BYTES = 128_000
@@ -18,18 +19,23 @@ _MAX_UNTRACKED_DIFF_BYTES = 128_000
 
 def _run_git(repo_root: Path, *args: str, timeout: float = 20.0) -> tuple[int, str, str]:
     safe_dir = str(repo_root.resolve()).replace("\\", "/")
-    proc = subprocess.run(
-        ["git", "-c", f"safe.directory={safe_dir}", *args],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=build_sanitized_env(cwd=repo_root),
-        timeout=timeout,
-        check=False,
-    )
-    return proc.returncode, proc.stdout, proc.stderr
+    try:
+        proc = subprocess.run(
+            ["git", "-c", f"safe.directory={safe_dir}", *args],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=build_sanitized_env(cwd=repo_root),
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return -1, "", f"git command timed out after {timeout:.0f}s"
+    except OSError as exc:
+        return -1, "", str(exc)
 
 
 def git_status_summary(repo_root: Path) -> dict[str, Any]:
@@ -45,9 +51,9 @@ def git_status_summary(repo_root: Path) -> dict[str, Any]:
             if len(line) < 4:
                 continue
             xy = line[:2]
-            path = line[3:].strip().strip('"').replace("\\", "/")
+            path = _unquote_git_path(line[3:]).replace("\\", "/")
             if " -> " in path:
-                path = path.rsplit(" -> ", 1)[1].strip()
+                path = _unquote_git_path(path.rsplit(" -> ", 1)[1]).replace("\\", "/")
             if path.startswith(".forge/") or is_sensitive_read_path(path):
                 continue
             files.append(
@@ -116,16 +122,22 @@ def gh_create_pr(
         return {"ok": False, "error": "GitHub CLI (`gh`) is not installed on PATH."}
     if not title.strip():
         return {"ok": False, "error": "PR title is required."}
-    proc = subprocess.run(
-        [gh_bin, "pr", "create", "--title", title.strip(), "--body", body.strip()],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=45.0,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [gh_bin, "pr", "create", f"--title={title.strip()}", f"--body={body.strip()}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=build_sanitized_env(cwd=repo_root),
+            timeout=45.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "output": "gh pr create timed out after 45s."}
+    except OSError as exc:
+        return {"ok": False, "output": redact_text(str(exc))}
     return {
         "ok": proc.returncode == 0,
         "output": redact_text((proc.stdout + "\n" + proc.stderr).strip()),
@@ -236,7 +248,7 @@ def _build_untracked_hunks(repo_root: Path, *, start_index: int) -> list[DiffHun
     for line in status_out.splitlines():
         if not line.startswith("?? "):
             continue
-        rel = line[3:].strip().strip('"').replace("\\", "/")
+        rel = _unquote_git_path(line[3:]).replace("\\", "/")
         if not rel or rel.startswith(".forge/") or is_sensitive_read_path(rel):
             continue
         try:
@@ -345,6 +357,23 @@ def apply_single_hunk(
 
     if not patch_text.strip():
         return {"ok": False, "error": "Empty hunk patch."}
+    # Validate every target path referenced by the patch before handing it to `git apply`.
+    from forge.errors import PatchError
+    from forge.tools.patch import parse_unified_diff
+
+    try:
+        file_patches = parse_unified_diff(patch_text)
+    except PatchError as exc:
+        return {"ok": False, "error": f"Invalid hunk patch: {redact_text(str(exc))}"}
+    for fp in file_patches:
+        target = fp.target_path.replace("\\", "/").strip()
+        if not target or target == "/dev/null":
+            return {"ok": False, "error": "Patch contains invalid target path."}
+        if is_sensitive_read_path(target):
+            return {"ok": False, "error": f"Refusing to modify sensitive path: {target}"}
+        blocked, reason = is_protected_write_path(target)
+        if blocked:
+            return {"ok": False, "error": f"Refusing to modify protected path '{target}': {reason}"}
     cmd = ["apply", "--recount"]
     if reverse:
         cmd.append("-R")
@@ -352,15 +381,20 @@ def apply_single_hunk(
         cmd.append("--cached")
     cmd.append("-")
     safe_dir = str(repo_root.resolve()).replace("\\", "/")
-    proc = subprocess.run(
-        ["git", "-c", f"safe.directory={safe_dir}", *cmd],
-        cwd=str(repo_root),
-        input=patch_text.replace("\r\n", "\n").encode("utf-8"),
-        capture_output=True,
-        env=build_sanitized_env(cwd=repo_root),
-        timeout=15.0,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-c", f"safe.directory={safe_dir}", *cmd],
+            cwd=str(repo_root),
+            input=patch_text.replace("\r\n", "\n").encode("utf-8"),
+            capture_output=True,
+            env=build_sanitized_env(cwd=repo_root),
+            timeout=15.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "output": "git apply timed out after 15s."}
+    except OSError as exc:
+        return {"ok": False, "output": redact_text(str(exc))}
     out_text = proc.stdout.decode("utf-8", errors="replace")
     err_text = proc.stderr.decode("utf-8", errors="replace")
     return {

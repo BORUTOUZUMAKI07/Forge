@@ -28,6 +28,7 @@ from forge.errors import (
     ForgeError,
     PolicyError,
     ProviderError,
+    is_provider_unavailable,
 )
 from forge.gateway.budget import BudgetGuard, BudgetLimits
 from forge.gateway.cache import ResponseCache
@@ -797,14 +798,14 @@ class AgentRunner:
                         prior_block = "## [PRIOR SESSION CONTEXT]\n" + "\n".join(
                             redact_text(e) for e in history_entries[-12:]
                         )
-                        if prior_block not in context_bundle.rendered_text:
-                            context_bundle = context_bundle.model_copy(
-                                update={
-                                    "rendered_text": (
-                                        prior_block + "\n\n" + context_bundle.rendered_text
-                                    )
-                                }
-                            )
+                        base_rendered = context_bundle.rendered_text
+                        marker = "## [PRIOR SESSION CONTEXT]\n"
+                        if base_rendered.startswith(marker):
+                            _, _, rest = base_rendered.partition("\n\n")
+                            base_rendered = rest or base_rendered
+                        context_bundle = context_bundle.model_copy(
+                            update={"rendered_text": (prior_block + "\n\n" + base_rendered)}
+                        )
                     plan_action, resp = generate_plan(
                         gateway,
                         task=task,
@@ -949,14 +950,14 @@ class AgentRunner:
                         prior_block = "## [PRIOR SESSION CONTEXT]\n" + "\n".join(
                             redact_text(e) for e in history_entries[-12:]
                         )
-                        if prior_block not in context_bundle.rendered_text:
-                            context_bundle = context_bundle.model_copy(
-                                update={
-                                    "rendered_text": (
-                                        prior_block + "\n\n" + context_bundle.rendered_text
-                                    )
-                                }
-                            )
+                        base_rendered = context_bundle.rendered_text
+                        marker = "## [PRIOR SESSION CONTEXT]\n"
+                        if base_rendered.startswith(marker):
+                            _, _, rest = base_rendered.partition("\n\n")
+                            base_rendered = rest or base_rendered
+                        context_bundle = context_bundle.model_copy(
+                            update={"rendered_text": (prior_block + "\n\n" + base_rendered)}
+                        )
 
                     compacted = make_compacted()
                     moved_to_verify = False
@@ -1167,7 +1168,6 @@ class AgentRunner:
                                 moved_to_verify = True
                                 break
 
-                        touched_before = len(touched_files)
                         outcome = executor.execute(
                             step_id=current_step_id,
                             action=edit_action,
@@ -1195,13 +1195,7 @@ class AgentRunner:
                             transition(AgentState.FAILED, final_reason)
                             moved_to_verify = True
                             break
-                        all_batch_ok = all(cres.ok for _, _, cres in outcome.tool_results)
-                        if outcome.proceed_to_verify or (
-                            native_calls_used
-                            and not outcome.error
-                            and all_batch_ok
-                            and len(touched_files) > touched_before
-                        ):
+                        if outcome.proceed_to_verify:
                             transition(
                                 AgentState.VERIFY, edit_action.summary or "edit step complete"
                             )
@@ -1391,7 +1385,7 @@ class AgentRunner:
                 transition(AgentState.FAILED, final_reason)
             re_raise_exc = exc
         except ProviderError as exc:
-            provider_unavailable = True
+            provider_unavailable = is_provider_unavailable(exc)
             final_status = VerdictStatus.FAILED
             final_reason = redact_text(exc.message)
             audit.error(final_reason)

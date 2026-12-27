@@ -95,8 +95,13 @@ class _NativeToolMockProvider(ModelProvider):
         del messages, tool_specs, model, temperature, max_tokens, timeout_seconds
         self.tool_call_invocations += 1
         calls = self._tool_turns.pop(0) if self._tool_turns else []
+        text = (
+            "Executing native tool calls"
+            if calls
+            else json.dumps({"action": "verify", "summary": "ready to verify"})
+        )
         resp = ModelResponse(
-            text="Executing native tool calls",
+            text=text,
             provider=self.name,
             model=self.default_model,
             prompt_tokens=15,
@@ -177,7 +182,7 @@ def test_native_tool_calling_wired_into_live_agent_loop(tmp_path: Path) -> None:
     finally:
         agent.close()
 
-    assert mock.tool_call_invocations == 2
+    assert mock.tool_call_invocations == 3
     assert verdict.status == VerdictStatus.VERIFIED_PASS
     assert "return a + b" in (tmp_path / "math_mod.py").read_text(encoding="utf-8")
 

@@ -84,19 +84,19 @@ def register_admin_commands(
         try:
             validate_session_id(session_id)
         except ConfigError as exc:
-            console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+            console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
             raise typer.Exit(code=5) from exc
         config = load_or_exit(repo_root=repo.resolve())
         forge_dir = resolve_forge_dir(repo.resolve(), config)
         db_path = forge_dir / "state.db"
         if not db_path.is_file():
-            console.print(f"[red]No Forge state found at {db_path}[/red]")
+            console.print(f"[red]No Forge state found at {escape(str(db_path))}[/red]")
             raise typer.Exit(code=5)
 
         with ForgeStore(db_path) as store:
             session = store.get_session(session_id)
             if session is None:
-                console.print(f"[red]Session not found: {session_id}[/red]")
+                console.print(f"[red]Session not found: {escape(session_id)}[/red]")
                 raise typer.Exit(code=5)
             budget = store.get_budget(session_id)
             verdict = store.get_verdict(session_id)
@@ -146,14 +146,16 @@ def register_admin_commands(
         try:
             validate_session_id(session_id)
         except ConfigError as exc:
-            console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+            console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
             raise typer.Exit(code=5) from exc
         config = load_or_exit(repo_root=repo.resolve())
         forge_dir = resolve_forge_dir(repo.resolve(), config)
         trace_path = forge_dir / "traces" / f"{session_id}.jsonl"
         events = TraceWriter.read_events(trace_path, tail=tail)
         if not events:
-            console.print(f"[yellow]No trace events found for session {session_id}[/yellow]")
+            console.print(
+                f"[yellow]No trace events found for session {escape(session_id)}[/yellow]"
+            )
             return
 
         table = Table(title=f"Trace: {escape(session_id)} (last {len(events)})", show_header=True)

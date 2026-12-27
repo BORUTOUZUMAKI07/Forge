@@ -102,30 +102,41 @@ _IDENT_KINDS: frozenset[str] = frozenset(
 
 
 @lru_cache(maxsize=32)
-def _load_parser_spec(mod_name: str, fn_name: str) -> Any | None:
+def _load_language_spec(mod_name: str, fn_name: str) -> Any | None:
     try:
         ts = importlib.import_module("tree_sitter")
         gram = importlib.import_module(mod_name)
         lang_capsule = getattr(gram, fn_name)()
-        language = ts.Language(lang_capsule)
+        return ts.Language(lang_capsule)
+    except Exception:
+        return None
+
+
+def _load_language(suffix: str, *, text: str = "") -> Any | None:
+    ext = suffix.lower()
+    if ext == ".php" and text and "<?" not in text:
+        return _load_language_spec(*_PHP_ONLY_SPEC)
+    spec = _GRAMMAR_SPECS.get(ext)
+    if spec is None:
+        return None
+    return _load_language_spec(*spec)
+
+
+def _load_parser(suffix: str, *, text: str = "") -> Any | None:
+    """Create a fresh thread-safe `ts.Parser` backed by a cached immutable `ts.Language`."""
+    language = _load_language(suffix, text=text)
+    if language is None:
+        return None
+    try:
+        ts = importlib.import_module("tree_sitter")
         return ts.Parser(language)
     except Exception:
         return None
 
 
-def _load_parser(suffix: str, *, text: str = "") -> Any | None:
-    ext = suffix.lower()
-    if ext == ".php" and text and "<?" not in text:
-        return _load_parser_spec(*_PHP_ONLY_SPEC)
-    spec = _GRAMMAR_SPECS.get(ext)
-    if spec is None:
-        return None
-    return _load_parser_spec(*spec)
-
-
 def has_treesitter_for(suffix: str) -> bool:
     """Return True when compiled tree-sitter + grammar wheel is available for `suffix`."""
-    return _load_parser(suffix) is not None
+    return _load_language(suffix) is not None
 
 
 def _node_text(node: Any, src: bytes) -> str:
@@ -281,7 +292,14 @@ def extract_treesitter_facts(
                 key = (ident, start_line)
                 if key not in seen_refs:
                     seen_refs.add(key)
-                    refs.append((rel_path, ident, start_line, int(node.start_point[1])))
+                    byte_col = int(node.start_point[1])
+                    line_start_byte = max(0, int(node.start_byte) - byte_col)
+                    char_col = len(
+                        src[line_start_byte : int(node.start_byte)].decode(
+                            "utf-8", errors="replace"
+                        )
+                    )
+                    refs.append((rel_path, ident, start_line, char_col))
 
         children = node.children
         for child in reversed(children):

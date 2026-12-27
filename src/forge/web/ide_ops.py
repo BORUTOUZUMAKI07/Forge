@@ -21,15 +21,28 @@ _IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]{0,100}$")
 _FENCE_RE = re.compile(r"^```[A-Za-z0-9_-]*\s*|\s*```$")
 
 
+def _is_loopback_ollama_url(raw_url: str) -> bool:
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(raw_url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
 def check_providers_status(repo_root: Path) -> dict[str, Any]:
     """Return safe provider readiness including live local Ollama reachability (never returns secrets)."""
     status = read_safe_env_status(repo_root)
     ollama_url = str(status.get("ollama_base_url") or "http://127.0.0.1:11434").rstrip("/")
     ollama_reachable = False
     ollama_models: list[str] = []
-    if ollama_url.startswith(("http://127.0.0.1", "http://localhost")):
+    if _is_loopback_ollama_url(ollama_url):
         try:
-            with httpx.Client(timeout=0.8, trust_env=False) as client:
+            with httpx.Client(timeout=0.8, trust_env=False, follow_redirects=False) as client:
                 resp = client.get(f"{ollama_url}/api/tags")
                 if resp.status_code < 400:
                     data = resp.json()
@@ -119,7 +132,7 @@ def ide_rename(
         return {"ok": False, "error": "Rename requires explicit approval (approved=True)."}
 
     line_map: dict[str, set[int]] = defaultdict(set)
-    for d in idx.find_definition(old_sym, limit=50):
+    for d in idx.find_definition(old_sym, limit=100):
         line_map[str(d["path"])].add(int(d["line"]))
     for r in idx.find_references(old_sym, limit=200):
         line_map[str(r["path"])].add(int(r["line"]))
@@ -128,6 +141,7 @@ def ide_rename(
     file_plans: list[dict[str, Any]] = []
     total_edits = 0
     applied_files: list[str] = []
+    from forge.context.polyglot import POLYGLOT_EXTS, strip_comments_and_strings
 
     for rel, lines_set in sorted(line_map.items()):
         if is_sensitive_read_path(rel):
@@ -144,15 +158,40 @@ def ide_rename(
             continue
         raw_text = fp.read_text(encoding="utf-8", errors="replace")
         file_lines = raw_text.splitlines(keepends=True)
+        suffix_low = fp.suffix.lower()
+        code_lines: list[str] | None = None
+        if suffix_low in POLYGLOT_EXTS:
+            code_lines = strip_comments_and_strings(raw_text, suffix=suffix_low).splitlines(
+                keepends=True
+            )
         changed_lines: list[int] = []
         file_count = 0
         for ln_no in sorted(lines_set):
             if 1 <= ln_no <= len(file_lines):
-                updated, n = token_re.subn(new_sym, file_lines[ln_no - 1])
-                if n > 0:
-                    file_lines[ln_no - 1] = updated
+                orig_line = file_lines[ln_no - 1]
+                mask_line = (
+                    code_lines[ln_no - 1]
+                    if code_lines is not None and ln_no - 1 < len(code_lines)
+                    else orig_line
+                )
+                # Only replace identifier matches outside strings/comments when lexed.
+                spans = [m.span() for m in token_re.finditer(mask_line)]
+                if suffix_low in {".py", ".pyi"} and spans:
+                    # Guard Python `#` comment tail safely.
+                    hash_idx = orig_line.find("#")
+                    if hash_idx >= 0 and not any(ch in orig_line[:hash_idx] for ch in ('"', "'")):
+                        spans = [(s, e) for s, e in spans if e <= hash_idx]
+                if spans:
+                    parts: list[str] = []
+                    cursor = 0
+                    for start_i, end_i in spans:
+                        parts.append(orig_line[cursor:start_i])
+                        parts.append(new_sym)
+                        cursor = end_i
+                    parts.append(orig_line[cursor:])
+                    file_lines[ln_no - 1] = "".join(parts)
                     changed_lines.append(ln_no)
-                    file_count += n
+                    file_count += len(spans)
         if file_count > 0:
             total_edits += file_count
             file_plans.append({"path": rel, "count": file_count, "lines": changed_lines[:30]})
@@ -181,10 +220,17 @@ def ide_inline_complete(
     rel_path: str,
     prefix: str,
     suffix: str,
+    gateway: Any = None,
 ) -> dict[str, Any]:
     """Generate a short ghost-text completion via the user's configured fast provider."""
-    cfg = load_config(repo_root=repo_root)
-    gw = build_gateway(cfg)
+    if rel_path and is_sensitive_read_path(rel_path):
+        return {"ok": False, "error": "Refusing inline completion on sensitive file."}
+    owns_gateway = gateway is None
+    if owns_gateway:
+        cfg = load_config(repo_root=repo_root)
+        gw = build_gateway(cfg)
+    else:
+        gw = gateway
     try:
         if not gw.configured_providers():
             return {"ok": False, "error": "No LLM provider configured."}
@@ -224,4 +270,5 @@ def ide_inline_complete(
     except Exception as exc:
         return {"ok": False, "error": redact_text(str(exc)[:200])}
     finally:
-        gw.close()
+        if owns_gateway:
+            gw.close()

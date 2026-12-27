@@ -14,6 +14,7 @@ from forge.agent.parallel import ParallelTaskResult, ParallelTaskSpec, run_paral
 from forge.config import load_config, resolve_forge_dir
 from forge.context.embeddings import LocalEmbeddingStore
 from forge.context.index import CodeIndex
+from forge.gateway.router import ModelGateway, build_gateway
 from forge.lsp.manager import LSPManager
 from forge.safety.policy import evaluate_command_policy
 from forge.safety.redact import redact_text
@@ -69,10 +70,19 @@ class WorkbenchState:
         self._idx_lock = threading.Lock()
         self._code_index: CodeIndex | None = None
         self._idx_last_sync: float = 0.0
+        self._gw_lock = threading.Lock()
+        self._inline_gw: ModelGateway | None = None
+        self._inline_env_sig: tuple[int, int] | None = None
 
     def close(self) -> None:
         self.cancel()
         self.pty_stop()
+        with self._gw_lock:
+            if self._inline_gw is not None:
+                with contextlib.suppress(Exception):
+                    self._inline_gw.close()
+                self._inline_gw = None
+                self._inline_env_sig = None
         with self._lsp_lock:
             if self._lsp is not None:
                 with contextlib.suppress(Exception):
@@ -142,6 +152,7 @@ class WorkbenchState:
                     reverse=reverse,
                     untracked_path=cached.path if cached.untracked else "",
                 )
+            return {"ok": False, "error": f"Unknown or stale hunk id: {hunk_id}"}
         return apply_single_hunk(self.repo_root, patch, reverse=reverse)
 
     def get_diagnostics(self, rel_path: str) -> dict[str, Any]:
@@ -187,8 +198,44 @@ class WorkbenchState:
                 approved=approved,
             )
 
+    def invalidate_gateway(self) -> None:
+        """Close and clear the cached inline-completion gateway after settings changes."""
+        with self._gw_lock:
+            if self._inline_gw is not None:
+                with contextlib.suppress(Exception):
+                    self._inline_gw.close()
+                self._inline_gw = None
+                self._inline_env_sig = None
+
+    def _env_signature(self) -> tuple[int, int] | None:
+        env_path = self.repo_root / ".env"
+        try:
+            st = env_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def ide_complete(self, *, rel_path: str, prefix: str, suffix: str) -> dict[str, Any]:
-        return ide_inline_complete(self.repo_root, rel_path=rel_path, prefix=prefix, suffix=suffix)
+        from forge.safety.path_policy import is_sensitive_read_path
+
+        if rel_path and is_sensitive_read_path(rel_path):
+            return {"ok": False, "error": "Refusing inline completion on sensitive file."}
+        with self._gw_lock:
+            sig = self._env_signature()
+            if self._inline_gw is None or sig != self._inline_env_sig:
+                if self._inline_gw is not None:
+                    with contextlib.suppress(Exception):
+                        self._inline_gw.close()
+                cfg = load_config(repo_root=self.repo_root)
+                self._inline_gw = build_gateway(cfg)
+                self._inline_env_sig = sig
+            return ide_inline_complete(
+                self.repo_root,
+                rel_path=rel_path,
+                prefix=prefix,
+                suffix=suffix,
+                gateway=self._inline_gw,
+            )
 
     def semantic_search(self, query: str) -> list[dict[str, Any]]:
         cfg = load_config(repo_root=self.repo_root)
@@ -407,16 +454,21 @@ class WorkbenchState:
                 def _on_approve_plan(
                     steps: list[str], summary: str
                 ) -> tuple[bool, list[str] | None]:
-                    self._plan_event.clear()
-                    self._plan_decision = (False, None)
-                    self._pending_plan = {
-                        "summary": redact_text(summary),
-                        "steps": [redact_text(s) for s in steps],
-                    }
-                    self.hub.publish("plan_approval_needed", dict(self._pending_plan))
+                    with self._run_lock:
+                        if self._cancel_event.is_set():
+                            return (False, None)
+                        self._plan_event.clear()
+                        self._plan_decision = (False, None)
+                        self._pending_plan = {
+                            "summary": redact_text(summary),
+                            "steps": [redact_text(s) for s in steps],
+                        }
+                        pending_copy = dict(self._pending_plan)
+                    self.hub.publish("plan_approval_needed", pending_copy)
                     self._plan_event.wait(timeout=300.0)
-                    dec = self._plan_decision
-                    self._pending_plan = None
+                    with self._run_lock:
+                        dec = self._plan_decision
+                        self._pending_plan = None
                     self.hub.publish("plan_approval_resolved", {"approved": dec[0]})
                     return dec
 
@@ -513,19 +565,44 @@ class WorkbenchState:
         return True
 
     def cancel(self) -> bool:
-        self._cancel_event.set()
-        self._parallel_cancel.set()
-        self._plan_decision = (False, None)
-        self._plan_event.set()
+        with self._run_lock:
+            self._cancel_event.set()
+            self._plan_decision = (False, None)
+            self._plan_event.set()
         self.approvals.cancel_pending()
         self.hub.publish("info", {"message": "Cancellation requested."})
         return True
 
+    def cancel_parallel(self) -> bool:
+        self._parallel_cancel.set()
+        self.hub.publish("info", {"message": "Parallel batch cancellation requested."})
+        return True
+
+    def snapshot_status(self) -> dict[str, Any]:
+        with self._run_lock:
+            return {
+                "running": self._running,
+                "parallel_running": self._parallel_running,
+                "parallel_results": list(self._parallel_results),
+                "chat_turns": len(self._chat_turns),
+                "last_session_id": self._last_session_id,
+                "pending_plan": dict(self._pending_plan) if self._pending_plan else None,
+                "last_verdict": dict(self._last_verdict) if self._last_verdict else None,
+            }
+
+    def snapshot_parallel_status(self) -> dict[str, Any]:
+        with self._run_lock:
+            return {
+                "running": self._parallel_running,
+                "results": list(self._parallel_results),
+            }
+
     def resolve_plan(self, approved: bool, edited_steps: list[str] | None) -> bool:
-        if self._pending_plan is None:
-            return False
-        self._plan_decision = (approved, edited_steps)
-        self._plan_event.set()
+        with self._run_lock:
+            if self._pending_plan is None:
+                return False
+            self._plan_decision = (approved, edited_steps)
+            self._plan_event.set()
         return True
 
     def start_parallel(self, specs_raw: list[dict[str, Any]]) -> tuple[bool, str]:

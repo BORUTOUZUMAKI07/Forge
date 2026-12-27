@@ -55,10 +55,10 @@ def write_preserving_eol_and_bom(target: Path, content: str) -> None:
     raw = normalized.encode("utf-8")
     if has_bom:
         raw = b"\xef\xbb\xbf" + raw
+    from forge.store.lock import atomic_write_bytes
+
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.forge_tmp")
-    tmp.write_bytes(raw)
-    os.replace(tmp, target)
+    atomic_write_bytes(target, raw)
 
 
 def list_repo_tree(repo_root: Path, max_files: int = 800) -> list[str]:
@@ -146,13 +146,33 @@ def update_local_env(repo_root: Path, updates: dict[str, str]) -> dict[str, Any]
         "FORGE_MODE",
     }
     clean_updates: dict[str, str] = {}
+    from urllib.parse import urlparse
+
+    from forge.config import PROVIDER_ORDER_DEFAULT
+
     for k, v in updates.items():
         key = str(k).strip().upper()
         if key not in allowed_keys:
             continue
         val = str(v).replace("\r", "").replace("\n", "").strip()
-        if val:
-            clean_updates[key] = val
+        if not val:
+            continue
+        if key == "FORGE_MODE" and val.lower() not in {"ask", "edit", "auto"}:
+            return {"ok": False, "error": f"Invalid FORGE_MODE: {val!r} (expected ask|edit|auto)."}
+        if key == "OLLAMA_BASE_URL":
+            parsed = urlparse(val)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                return {"ok": False, "error": f"Invalid OLLAMA_BASE_URL: {val!r}."}
+        if key == "PROVIDER_ORDER":
+            parts = [p.strip().lower() for p in val.split(",") if p.strip()]
+            bad = [p for p in parts if p not in PROVIDER_ORDER_DEFAULT]
+            if not parts or bad:
+                return {
+                    "ok": False,
+                    "error": f"Invalid PROVIDER_ORDER entries: {', '.join(bad) or 'empty'}.",
+                }
+            val = ",".join(dict.fromkeys(parts))
+        clean_updates[key] = val
     if not clean_updates:
         return {"ok": False, "error": "No valid settings provided."}
     env_path = repo_root / ".env"

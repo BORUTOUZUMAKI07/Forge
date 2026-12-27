@@ -298,9 +298,10 @@ class MCPHttpClient:
 
     def reconnect(self) -> dict[str, Any]:
         """Reset transient session state and re-run the MCP `initialize` handshake."""
-        self.session_id = None
-        self._headers.pop("MCP-Session-Id", None)
-        self._initialized = False
+        with self._lock:
+            self.session_id = None
+            self._headers.pop("MCP-Session-Id", None)
+            self._initialized = False
         return self.initialize()
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
@@ -326,7 +327,10 @@ class MCPHttpClient:
         content_type = resp.headers.get("content-type", "").lower()
         payloads: list[Any] = []
         if "text/event-stream" in content_type:
-            for _, parsed in _iter_sse_json_payloads(resp.text.splitlines()):
+            raw_text = resp.text
+            if len(raw_text.encode("utf-8", errors="ignore")) > _MAX_SSE_BYTES:
+                raw_text = raw_text[:_MAX_SSE_BYTES]
+            for _, parsed in _iter_sse_json_payloads(raw_text.splitlines()[:_MAX_SSE_LINES]):
                 payloads.append(parsed)
         else:
             try:
@@ -415,6 +419,3 @@ class MCPHttpClient:
         if owned is not None:
             with contextlib.suppress(Exception):
                 owned.close()
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                self._client.close()

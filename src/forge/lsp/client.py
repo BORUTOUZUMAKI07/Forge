@@ -428,12 +428,13 @@ class LSPClient:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.kill()
                 proc.wait(timeout=1.0)
-        for pipe in (proc.stdout, proc.stderr):
-            with contextlib.suppress(OSError):
-                if pipe:
-                    pipe.close()
         if self._reader_thread is not None and self._reader_thread.is_alive():
             self._reader_thread.join(timeout=1.0)
+        if self._reader_thread is None or not self._reader_thread.is_alive():
+            for pipe in (proc.stdout, proc.stderr):
+                with contextlib.suppress(OSError):
+                    if pipe:
+                        pipe.close()
         self._proc = None
 
     def __enter__(self) -> LSPClient:

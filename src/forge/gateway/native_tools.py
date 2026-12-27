@@ -241,7 +241,9 @@ def complete_openai_with_tools(
         headers.update(extra_headers)
 
     start = time.perf_counter()
-    active_client = client if client is not None else httpx.Client(timeout=timeout_seconds)
+    active_client = (
+        client if client is not None else httpx.Client(timeout=timeout_seconds, trust_env=False)
+    )
     should_close = client is None
     try:
         resp = active_client.post(
@@ -281,7 +283,11 @@ def complete_openai_with_tools(
     completion_tokens = int(usage.get("completion_tokens") or 0)
     total_tokens = int(usage.get("total_tokens") or 0)
     raw_cost = usage.get("cost")
-    cost_usd: float | None = float(raw_cost) if isinstance(raw_cost, int | float) else None
+    cost_usd: float | None = (
+        float(raw_cost)
+        if (not isinstance(raw_cost, bool) and isinstance(raw_cost, int | float) and raw_cost >= 0)
+        else None
+    )
     estimated = False
     if total_tokens == 0:
         prompt_tokens = count_tokens_estimate("\n".join(m.content for m in messages), model)
@@ -401,7 +407,9 @@ def complete_anthropic_with_tools(
     }
 
     start = time.perf_counter()
-    active_client = client if client is not None else httpx.Client(timeout=timeout_seconds)
+    active_client = (
+        client if client is not None else httpx.Client(timeout=timeout_seconds, trust_env=False)
+    )
     should_close = client is None
     try:
         resp = active_client.post(
@@ -512,7 +520,9 @@ def stream_anthropic_with_tools(
     }
 
     start = time.perf_counter()
-    active_client = client if client is not None else httpx.Client(timeout=timeout_seconds)
+    active_client = (
+        client if client is not None else httpx.Client(timeout=timeout_seconds, trust_env=False)
+    )
     should_close = client is None
     text_chunks: list[str] = []
     # Maps content_block index -> {"id": str, "name": str, "input_parts": list[str], "initial": Any}

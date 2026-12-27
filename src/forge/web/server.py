@@ -122,20 +122,22 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 return False
             return True
 
-        def _read_json_body(self) -> dict[str, Any]:
+        def _read_json_body(self) -> tuple[dict[str, Any] | None, int | None]:
             length_raw = self.headers.get("Content-Length", "0")
             try:
                 length = int(length_raw)
             except ValueError:
-                return {}
-            if length <= 0 or length > _MAX_BODY_BYTES:
-                return {}
+                return {}, None
+            if length > _MAX_BODY_BYTES:
+                return None, HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+            if length <= 0:
+                return {}, None
             raw = self.rfile.read(length)
             try:
                 parsed = json.loads(raw.decode("utf-8"))
             except Exception:
-                return {}
-            return parsed if isinstance(parsed, dict) else {}
+                return {}, None
+            return (parsed if isinstance(parsed, dict) else {}), None
 
         def _handle_sse(self) -> None:
             ws = server_ref.state
@@ -237,7 +239,14 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 return
             if not self._require_auth(query):
                 return
-            status_code, payload = dispatch_api_post(server_ref.state, path, self._read_json_body())
+            body, err_status = self._read_json_body()
+            if err_status is not None or body is None:
+                self._send_json(
+                    {"error": f"Request body exceeds {_MAX_BODY_BYTES} byte limit."},
+                    status=err_status or HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                )
+                return
+            status_code, payload = dispatch_api_post(server_ref.state, path, body)
             self._send_json(payload, status=status_code)
 
     return _Handler
@@ -245,6 +254,8 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
 
 class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that suppresses noisy tracebacks on benign client disconnects."""
+
+    daemon_threads = True
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]

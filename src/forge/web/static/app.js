@@ -36,6 +36,24 @@
   let contextChips = [];
   let streamEl = null;
   let streamBuffer = "";
+  let streamRafId = null;
+  const flushStreamRender = () => {
+    streamRafId = null;
+    if (!streamEl) return;
+    streamEl.innerHTML = Render.renderMarkdown(streamBuffer);
+    $("timeline").scrollTop = $("timeline").scrollHeight;
+  };
+  const resetStream = () => {
+    if (streamRafId !== null) {
+      cancelAnimationFrame(streamRafId);
+      streamRafId = null;
+    }
+    if (streamEl && streamBuffer) {
+      streamEl.innerHTML = Render.renderMarkdown(streamBuffer);
+    }
+    streamEl = null;
+    streamBuffer = "";
+  };
   let pendingApprovalId = "";
   let diffMode = "unified";
   let lastDiffHunks = [];
@@ -706,7 +724,7 @@
   function connectSSE() {
     const es = new EventSource("/api/events");
     es.addEventListener("run_started", (e) => {
-      setRunning(true); streamEl = null; streamBuffer = "";
+      setRunning(true); resetStream();
       appendUser(JSON.parse(e.data).data.task);
     });
     es.addEventListener("state", (e) => {
@@ -721,16 +739,17 @@
         $("timeline").appendChild(streamEl);
       }
       streamBuffer += JSON.parse(e.data).data.delta;
-      streamEl.innerHTML = Render.renderMarkdown(streamBuffer);
-      $("timeline").scrollTop = $("timeline").scrollHeight;
+      if (streamRafId === null) {
+        streamRafId = requestAnimationFrame(flushStreamRender);
+      }
     });
     es.addEventListener("tool", (e) => {
-      streamEl = null; streamBuffer = "";
+      resetStream();
       const d = JSON.parse(e.data).data;
       appendTool(d.name, d.ok, d.duration_ms, d.detail);
     });
     es.addEventListener("verify", (e) => {
-      streamEl = null; streamBuffer = "";
+      resetStream();
       const d = JSON.parse(e.data).data;
       appendTool(`verify (${d.status})`, d.status === "VERIFIED_PASS", 0, d.reason);
     });
@@ -739,6 +758,7 @@
     es.addEventListener("approval_needed", (e) => showApproval(JSON.parse(e.data).data));
     es.addEventListener("approval_resolved", () => $("approval-card").classList.add("hidden"));
     es.addEventListener("verdict", (e) => {
+      resetStream();
       const d = JSON.parse(e.data).data;
       appendVerdict(d);
       if (d.session_id) loadWalkthrough(d.session_id);
@@ -748,12 +768,14 @@
       if (e.data) appendTool("error", false, 0, JSON.parse(e.data).data.message);
     });
     es.addEventListener("run_finished", () => {
+      resetStream();
       setRunning(false);
       $("plan-card").classList.add("hidden");
       $("approval-card").classList.add("hidden");
       loadStatus();
     });
     es.addEventListener("chat_reset", () => {
+      resetStream();
       $("chat-turns-badge").textContent = "";
       const empty = $("agent-empty");
       $("timeline").innerHTML = "";
@@ -924,7 +946,9 @@
       const end = ed.selectionEnd;
       ed.value = ed.value.slice(0, start) + "    " + ed.value.slice(end);
       ed.selectionStart = ed.selectionEnd = start + 4;
-      dirtyFiles.add(getActiveFilePath());
+      const rel = getActiveFilePath();
+      if (!rel) return;
+      dirtyFiles.add(rel);
       syncEditOverlay();
       syncEditModeUI();
       renderTabs();
@@ -1071,13 +1095,20 @@
     await api("/api/steer", { method: "POST", body: JSON.stringify({ instruction: v }) });
     $("steer-input").value = "";
   };
-  $("btn-approve-plan").onclick = () => {
+  $("btn-approve-plan").onclick = async () => {
     const steps = $("plan-steps-edit").value.split("\n").map((s) => s.trim()).filter(Boolean);
-    api("/api/plan/decision", { method: "POST", body: JSON.stringify({ approved: true, steps }) });
+    const r = await api("/api/plan/decision", { method: "POST", body: JSON.stringify({ approved: true, steps }) });
+    if (!r.ok) toast((r.data && (r.data.error || r.data.message)) || "Failed to approve plan");
   };
-  $("btn-reject-plan").onclick = () => api("/api/plan/decision", { method: "POST", body: JSON.stringify({ approved: false }) });
+  $("btn-reject-plan").onclick = async () => {
+    const r = await api("/api/plan/decision", { method: "POST", body: JSON.stringify({ approved: false }) });
+    if (!r.ok) toast((r.data && (r.data.error || r.data.message)) || "Failed to reject plan");
+  };
   document.querySelectorAll(".apr-btn").forEach((b) => {
-    b.onclick = () => api("/api/approval/decision", { method: "POST", body: JSON.stringify({ id: pendingApprovalId, decision: b.dataset.decision }) });
+    b.onclick = async () => {
+      const r = await api("/api/approval/decision", { method: "POST", body: JSON.stringify({ id: pendingApprovalId, decision: b.dataset.decision }) });
+      if (!r.ok) toast((r.data && (r.data.error || r.data.message)) || "Failed to submit approval");
+    };
   });
 
   $("btn-commit").onclick = async () => {
@@ -1109,8 +1140,12 @@
   };
 
   $("btn-save-rules").onclick = async () => {
-    await api("/api/rules", { method: "POST", body: JSON.stringify({ target: "memory_md", content: $("memory-editor").value }) });
-    await api("/api/rules", { method: "POST", body: JSON.stringify({ target: "agents_md", content: $("agents-editor").value }) });
+    const r1 = await api("/api/rules", { method: "POST", body: JSON.stringify({ target: "memory_md", content: $("memory-editor").value }) });
+    const r2 = await api("/api/rules", { method: "POST", body: JSON.stringify({ target: "agents_md", content: $("agents-editor").value }) });
+    if (!r1.ok || !r2.ok) {
+      const err = (!r1.ok && r1.data && r1.data.error) || (!r2.ok && r2.data && r2.data.error) || "Failed to save rules";
+      return toast(err);
+    }
     toast("Saved rules & memory.");
   };
 

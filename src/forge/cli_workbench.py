@@ -50,7 +50,7 @@ def register_workbench_commands(
         try:
             validate_session_id(session_id)
         except ConfigError as exc:
-            console.print(f"[bold red]Error:[/bold red] {redact_text(str(exc))}")
+            console.print(f"[bold red]Error:[/bold red] {escape(redact_text(str(exc)))}")
             raise typer.Exit(code=5) from exc
 
         repo_root = repo.resolve()
@@ -58,13 +58,13 @@ def register_workbench_commands(
         forge_dir = resolve_forge_dir(repo_root, config)
         db_path = forge_dir / "state.db"
         if not db_path.is_file():
-            console.print(f"[red]No Forge state found at {db_path}[/red]")
+            console.print(f"[red]No Forge state found at {escape(str(db_path))}[/red]")
             raise typer.Exit(code=5)
 
         with ForgeStore(db_path) as store:
             session = store.get_session(session_id)
             if session is None:
-                console.print(f"[red]Session not found: {session_id}[/red]")
+                console.print(f"[red]Session not found: {escape(session_id)}[/red]")
                 raise typer.Exit(code=5)
             budget = store.get_budget(session_id)
             verdict = store.get_verdict(session_id)
@@ -95,7 +95,7 @@ def register_workbench_commands(
         payload = json.dumps(bundle, indent=2, ensure_ascii=False)
         if output is not None:
             atomic_write_text(output, payload)
-            console.print(f"[green]Exported redacted bundle to {output}[/green]")
+            console.print(f"[green]Exported redacted bundle to {escape(str(output))}[/green]")
         else:
             typer.echo(payload)
 
@@ -113,7 +113,9 @@ def register_workbench_commands(
         """Run an independent, read-only code review over working-tree, staged, or `base...HEAD` diff."""
         repo_root = repo.resolve()
         if not repo_root.is_dir():
-            console.print(f"[bold red]Repo directory not found:[/bold red] {repo_root}")
+            console.print(
+                f"[bold red]Repo directory not found:[/bold red] {escape(str(repo_root))}"
+            )
             raise typer.Exit(code=5)
 
         config = load_or_exit(
@@ -123,18 +125,21 @@ def register_workbench_commands(
         safe_dir = str(repo_root).replace("\\", "/")
 
         def _git(*args: str) -> str:
-            proc = subprocess.run(
-                ["git", "-c", f"safe.directory={safe_dir}", *args],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=15,
-                env=env,
-                check=False,
-            )
-            return proc.stdout if proc.returncode == 0 else ""
+            try:
+                proc = subprocess.run(
+                    ["git", "-c", f"safe.directory={safe_dir}", *args],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    env=env,
+                    check=False,
+                )
+                return proc.stdout if proc.returncode == 0 else ""
+            except (subprocess.TimeoutExpired, OSError):
+                return ""
 
         if base is not None and base.strip():
             base_ref = base.strip()
@@ -164,7 +169,9 @@ def register_workbench_commands(
                 raw_entry = line[3:].strip()
                 if " -> " in raw_entry:
                     raw_entry = raw_entry.rsplit(" -> ", 1)[1].strip()
-                norm_entry = raw_entry.strip('"').replace("\\", "/")
+                from forge.tools.git_tools import _unquote_git_path
+
+                norm_entry = _unquote_git_path(raw_entry).replace("\\", "/")
                 if norm_entry.startswith(".forge/") or is_sensitive_read_path(norm_entry):
                     continue
                 changed_names.append(norm_entry)

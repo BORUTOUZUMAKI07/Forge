@@ -16,16 +16,44 @@ _logger = get_logger("git")
 _MAX_DIFF_BYTES = 512_000
 
 
+def _unquote_git_path(raw: str) -> str:
+    """Decode git C-quoted paths (e.g. `\"dir/file with spaces.py\"`) cleanly."""
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        try:
+            return (
+                inner.encode("utf-8")
+                .decode("unicode_escape")
+                .encode("latin-1")
+                .decode("utf-8", errors="replace")
+            )
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            return inner
+    return s
+
+
 def _filter_sensitive_diff(diff_text: str) -> str:
     """Drop unified diff sections targeting sensitive read paths."""
+    import shlex
+
     if not diff_text:
         return ""
     kept: list[str] = []
     skip_section = False
     for line in diff_text.splitlines(keepends=True):
         if line.startswith("diff --git "):
-            parts = line.strip().split()
-            paths = [p[2:] if p.startswith(("a/", "b/")) else p for p in parts[2:]]
+            rest = line[len("diff --git ") :].strip()
+            try:
+                parts = shlex.split(rest, posix=True)
+            except ValueError:
+                parts = rest.split()
+            paths = [
+                _unquote_git_path(p)[2:]
+                if _unquote_git_path(p).startswith(("a/", "b/"))
+                else _unquote_git_path(p)
+                for p in parts
+            ]
             skip_section = any(is_sensitive_read_path(p) for p in paths)
         if not skip_section:
             kept.append(line)
@@ -35,8 +63,9 @@ def _filter_sensitive_diff(diff_text: str) -> str:
 def _run_git(
     repo_root: Path, args: list[str], timeout: float = 30.0
 ) -> subprocess.CompletedProcess[str]:
+    safe_arg = f"safe.directory={repo_root.resolve().as_posix()}"
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", safe_arg, *args],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
@@ -81,7 +110,8 @@ def get_git_diff_text(
 ) -> str:
     import threading
 
-    args = ["git", "diff"]
+    safe_arg = f"safe.directory={repo_root.resolve().as_posix()}"
+    args = ["git", "-c", safe_arg, "diff"]
     if staged:
         args.append("--staged")
     if path:
@@ -146,10 +176,12 @@ def get_git_diff_text(
         if err:
             _logger.warning("git diff failed (exit %s): %s", proc.returncode, err[:240])
             return f"(git diff unavailable: {err})"
+    from forge.safety.redact import redact_text
+
     text = b"".join(chunks).decode("utf-8", errors="replace")
     if not path:
         text = _filter_sensitive_diff(text)
-    return text.strip()
+    return redact_text(text.strip())
 
 
 def get_changed_files(repo_root: Path) -> list[str]:

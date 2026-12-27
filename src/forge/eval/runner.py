@@ -102,7 +102,13 @@ def _retry_wait_seconds(
     providers = config.configured_providers()
     if not providers:
         return 0.0
-    best = min(cooldown.remaining(p) for p in providers)
+    model_hint = config.default_model.strip() or None
+    best = min(
+        min(cooldown.remaining(p), cooldown.remaining(p, model_hint))
+        if model_hint
+        else cooldown.remaining(p)
+        for p in providers
+    )
     if best > max_wait_seconds:
         return None
     return max(0.0, best)

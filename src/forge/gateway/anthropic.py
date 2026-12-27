@@ -310,6 +310,7 @@ class AnthropicProvider(ModelProvider):
                 retryable=False,
                 hint="Set ANTHROPIC_API_KEY in .env or environment.",
             )
+        client, _ = self._get_client(timeout_seconds)
         return complete_anthropic_with_tools(
             provider_name=self.name,
             api_key=self._api_key,
@@ -321,7 +322,7 @@ class AnthropicProvider(ModelProvider):
             temperature=temperature,
             max_tokens=max_tokens,
             timeout_seconds=timeout_seconds,
-            client=self._client,
+            client=client,
             raise_http_error=self._raise_http_error,
             enable_prompt_caching=self._enable_prompt_caching,
         )
@@ -344,6 +345,7 @@ class AnthropicProvider(ModelProvider):
                 retryable=False,
                 hint="Set ANTHROPIC_API_KEY in .env or environment.",
             )
+        client, _ = self._get_client(timeout_seconds)
         return stream_anthropic_with_tools(
             provider_name=self.name,
             api_key=self._api_key,
@@ -356,7 +358,7 @@ class AnthropicProvider(ModelProvider):
             max_tokens=max_tokens,
             timeout_seconds=timeout_seconds,
             on_delta=on_delta,
-            client=self._client,
+            client=client,
             raise_http_error=self._raise_http_error,
             enable_prompt_caching=self._enable_prompt_caching,
         )

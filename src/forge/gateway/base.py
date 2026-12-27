@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -164,6 +165,8 @@ class ModelProvider(ABC):
 
     def __init__(self, *, client: httpx.Client | None = None) -> None:
         self._client = client
+        self._client_lock = threading.Lock()
+        self._owned_client: httpx.Client | None = None
 
     @abstractmethod
     def is_configured(self) -> bool:
@@ -253,18 +256,31 @@ class ModelProvider(ABC):
     def _get_client(self, timeout_seconds: float) -> tuple[httpx.Client, bool]:
         if self._client is not None:
             return self._client, False
-        owned: httpx.Client | None = getattr(self, "_owned_client", None)
-        if owned is None:
-            owned = httpx.Client(timeout=timeout_seconds, trust_env=False)
-            self._owned_client: httpx.Client | None = owned
-        return owned, False
+        lock = getattr(self, "_client_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._client_lock = lock
+        with lock:
+            owned: httpx.Client | None = getattr(self, "_owned_client", None)
+            if owned is None:
+                owned = httpx.Client(timeout=timeout_seconds, trust_env=False)
+                self._owned_client = owned
+            return owned, False
 
     def close(self) -> None:
         """Close any lazily pooled HTTP client owned by this provider."""
-        owned: httpx.Client | None = getattr(self, "_owned_client", None)
-        if owned is not None:
-            owned.close()
-            self._owned_client = None
+        lock = getattr(self, "_client_lock", None)
+        if lock is None:
+            owned: httpx.Client | None = getattr(self, "_owned_client", None)
+            if owned is not None:
+                owned.close()
+                self._owned_client = None
+            return
+        with lock:
+            owned = getattr(self, "_owned_client", None)
+            if owned is not None:
+                owned.close()
+                self._owned_client = None
 
     def _raise_http_error(self, resp: httpx.Response) -> None:
         status = resp.status_code

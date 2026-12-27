@@ -75,7 +75,7 @@ def mcp_list(
     try:
         servers = load_mcp_config(mcp_path, include_disabled=show_all)
     except (ConfigError, ValueError) as exc:
-        _console.print(f"[bold red]MCP config error:[/bold red] {redact_text(str(exc))}")
+        _console.print(f"[bold red]MCP config error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
 
     if as_json:
@@ -83,7 +83,7 @@ def mcp_list(
         typer.echo(json.dumps({"servers": safe_servers}, indent=2))
         return
     if not servers:
-        _console.print(f"[dim]No MCP servers configured at {mcp_path}[/dim]")
+        _console.print(f"[dim]No MCP servers configured at {escape(str(mcp_path))}[/dim]")
         return
 
     table = Table(title=f"MCP Servers ({escape(str(mcp_path))})", show_header=True)
@@ -142,10 +142,10 @@ def mcp_add(
             timeout_seconds=timeout,
         )
     except (ConfigError, ValueError) as exc:
-        _console.print(f"[bold red]MCP config error:[/bold red] {redact_text(str(exc))}")
+        _console.print(f"[bold red]MCP config error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
     save_mcp_server(mcp_path, server)
-    _console.print(f"[green]Saved MCP server '{name}' to {mcp_path}[/green]")
+    _console.print(f"[green]Saved MCP server '{escape(name)}' to {escape(str(mcp_path))}[/green]")
 
 
 @mcp_app.command(name="remove")
@@ -158,9 +158,13 @@ def mcp_remove(
     config = _load_or_exit(repo_root=repo_root)
     mcp_path = resolve_forge_dir(repo_root, config) / "mcp.json"
     if remove_mcp_server(mcp_path, name):
-        _console.print(f"[green]Removed MCP server '{name}' from {mcp_path}[/green]")
+        _console.print(
+            f"[green]Removed MCP server '{escape(name)}' from {escape(str(mcp_path))}[/green]"
+        )
         return
-    _console.print(f"[yellow]MCP server '{name}' not found in {mcp_path}[/yellow]")
+    _console.print(
+        f"[yellow]MCP server '{escape(name)}' not found in {escape(str(mcp_path))}[/yellow]"
+    )
     raise typer.Exit(code=5)
 
 
@@ -174,9 +178,11 @@ def mcp_enable(
     config = _load_or_exit(repo_root=repo_root)
     mcp_path = resolve_forge_dir(repo_root, config) / "mcp.json"
     if set_mcp_server_enabled(mcp_path, name, True):
-        _console.print(f"[green]Enabled MCP server '{name}'[/green]")
+        _console.print(f"[green]Enabled MCP server '{escape(name)}'[/green]")
         return
-    _console.print(f"[yellow]MCP server '{name}' not found in {mcp_path}[/yellow]")
+    _console.print(
+        f"[yellow]MCP server '{escape(name)}' not found in {escape(str(mcp_path))}[/yellow]"
+    )
     raise typer.Exit(code=5)
 
 
@@ -190,9 +196,11 @@ def mcp_disable(
     config = _load_or_exit(repo_root=repo_root)
     mcp_path = resolve_forge_dir(repo_root, config) / "mcp.json"
     if set_mcp_server_enabled(mcp_path, name, False):
-        _console.print(f"[yellow]Disabled MCP server '{name}'[/yellow]")
+        _console.print(f"[yellow]Disabled MCP server '{escape(name)}'[/yellow]")
         return
-    _console.print(f"[yellow]MCP server '{name}' not found in {mcp_path}[/yellow]")
+    _console.print(
+        f"[yellow]MCP server '{escape(name)}' not found in {escape(str(mcp_path))}[/yellow]"
+    )
     raise typer.Exit(code=5)
 
 
@@ -211,7 +219,7 @@ def mcp_health(
         typer.echo(json.dumps({"servers": results}, indent=2))
         return
     if not results:
-        _console.print(f"[dim]No MCP servers configured at {mcp_path}[/dim]")
+        _console.print(f"[dim]No MCP servers configured at {escape(str(mcp_path))}[/dim]")
         return
     table = Table(title="MCP Server Health", show_header=True)
     table.add_column("Name", style="cyan")
@@ -293,7 +301,9 @@ def mcp_login(
 
     token_path = resolve_forge_dir(repo_root, config) / "mcp_tokens.json"
     save_mcp_token(token_path, name, token_data)
-    _console.print(f"[green]Stored OAuth token for MCP server '{name}' at {token_path}[/green]")
+    _console.print(
+        f"[green]Stored OAuth token for MCP server '{escape(name)}' at {escape(str(token_path))}[/green]"
+    )
 
 
 @mcp_app.command(name="refresh")
@@ -310,7 +320,7 @@ def mcp_refresh(
     token_path = resolve_forge_dir(repo_root, config) / "mcp_tokens.json"
     entry = load_mcp_token_entry(token_path, name)
     if entry is None or not entry.get("refresh_token"):
-        _console.print(f"[red]No stored refresh_token found for MCP server '{name}'.[/red]")
+        _console.print(f"[red]No stored refresh_token found for MCP server '{escape(name)}'.[/red]")
         raise typer.Exit(code=5)
     try:
         refreshed = refresh_access_token(
@@ -320,10 +330,12 @@ def mcp_refresh(
             scope=scope,
         )
     except ConfigError as exc:
-        _console.print(f"[bold red]OAuth refresh failed:[/bold red] {redact_text(str(exc))}")
+        _console.print(
+            f"[bold red]OAuth refresh failed:[/bold red] {escape(redact_text(str(exc)))}"
+        )
         raise typer.Exit(code=5) from exc
     save_mcp_token(token_path, name, refreshed)
-    _console.print(f"[green]Refreshed OAuth token for MCP server '{name}'.[/green]")
+    _console.print(f"[green]Refreshed OAuth token for MCP server '{escape(name)}'.[/green]")
 
 
 @mcp_app.command(name="resources")
@@ -339,13 +351,13 @@ def mcp_resources(
     try:
         items = manager.list_server_resources(name)
     except Exception as exc:
-        _console.print(f"[bold red]MCP resources error:[/bold red] {redact_text(str(exc))}")
+        _console.print(f"[bold red]MCP resources error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
     if as_json:
         typer.echo(json.dumps({"server": name, "resources": items}, indent=2))
         return
     if not items:
-        _console.print(f"[dim]No resources exposed by '{name}'.[/dim]")
+        _console.print(f"[dim]No resources exposed by '{escape(name)}'.[/dim]")
         return
     table = Table(title=f"MCP Resources ({escape(name)})", show_header=True)
     table.add_column("URI", style="cyan")
@@ -374,7 +386,9 @@ def mcp_resource_read(
     try:
         data = manager.read_server_resource(name, uri)
     except Exception as exc:
-        _console.print(f"[bold red]MCP resource-read error:[/bold red] {redact_text(str(exc))}")
+        _console.print(
+            f"[bold red]MCP resource-read error:[/bold red] {escape(redact_text(str(exc)))}"
+        )
         raise typer.Exit(code=5) from exc
     if as_json:
         typer.echo(json.dumps(data, indent=2))
@@ -408,13 +422,13 @@ def mcp_prompts(
     try:
         items = manager.list_server_prompts(name)
     except Exception as exc:
-        _console.print(f"[bold red]MCP prompts error:[/bold red] {redact_text(str(exc))}")
+        _console.print(f"[bold red]MCP prompts error:[/bold red] {escape(redact_text(str(exc)))}")
         raise typer.Exit(code=5) from exc
     if as_json:
         typer.echo(json.dumps({"server": name, "prompts": items}, indent=2))
         return
     if not items:
-        _console.print(f"[dim]No prompts exposed by '{name}'.[/dim]")
+        _console.print(f"[dim]No prompts exposed by '{escape(name)}'.[/dim]")
         return
     table = Table(title=f"MCP Prompts ({escape(name)})", show_header=True)
     table.add_column("Name", style="cyan")
@@ -439,7 +453,7 @@ def mcp_prompt_get(
     try:
         parsed = json.loads(raw_args)
     except json.JSONDecodeError as exc:
-        _console.print(f"[bold red]Invalid --args JSON:[/bold red] {exc}")
+        _console.print(f"[bold red]Invalid --args JSON:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=5) from exc
     if not isinstance(parsed, dict):
         _console.print("[bold red]--args must be a JSON object.[/bold red]")
@@ -450,7 +464,9 @@ def mcp_prompt_get(
     try:
         data = manager.get_server_prompt(name, prompt_name, parsed)
     except Exception as exc:
-        _console.print(f"[bold red]MCP prompt-get error:[/bold red] {redact_text(str(exc))}")
+        _console.print(
+            f"[bold red]MCP prompt-get error:[/bold red] {escape(redact_text(str(exc)))}"
+        )
         raise typer.Exit(code=5) from exc
     if as_json:
         typer.echo(json.dumps(data, indent=2))

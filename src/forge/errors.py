@@ -70,17 +70,44 @@ class ProviderError(ForgeError):
         super().__init__(message, hint=hint)
 
 
+_AVAILABILITY_ERROR_KINDS: frozenset[str] = frozenset(
+    {
+        "rate_limit",
+        "quota",
+        "server_error",
+        "not_found",
+        "model_not_found",
+        "provider_unavailable",
+        "timeout",
+        "connection_error",
+    }
+)
+
+
 def is_provider_unavailable(exc: BaseException | None) -> bool:
-    """Classify infrastructure/provider outages distinctly from agent task failures."""
-    if isinstance(exc, ProviderError):
-        return True
+    """Classify transient/outage provider errors distinctly from permanent config/task failures."""
     if exc is None:
         return False
+    if isinstance(exc, ProviderError):
+        if exc.error_kind in _AVAILABILITY_ERROR_KINDS:
+            return True
+        if exc.error_kind in {"auth", "http_error", "request_too_large", "malformed_tool_call"}:
+            return False
+        if exc.status_code in {400, 401, 402, 403, 413, 422}:
+            return False
+        if exc.status_code is not None and (exc.status_code == 429 or exc.status_code >= 500):
+            return True
+        if exc.retryable:
+            return True
+        # Fall through to message inspection only for unstructured ProviderError(error_kind="unknown").
     text = str(exc).lower()
     return (
         "all configured providers failed" in text
         or "all tool-capable providers failed" in text
         or "provider unavailable" in text
+        or "http 429" in text
+        or "rate limit" in text
+        or "service unavailable" in text
     )
 
 

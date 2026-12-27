@@ -290,6 +290,8 @@ class LocalEmbeddingStore:
         else:
             self._conn.execute(sql, params)
             self._refresh_terms(rel_path, backend, text)
+        if len(self._vec_cache) >= 2048:
+            self._vec_cache.pop(next(iter(self._vec_cache)), None)
         self._vec_cache[rel_path] = (chash, backend, unit_vec)
         self._np_matrix_cache.clear()
         return backend
@@ -322,15 +324,17 @@ class LocalEmbeddingStore:
         seen: set[str] = set()
         indexed = 0
         skipped = 0
+        truncated = False
         with self._conn:
             for dirpath, dirnames, filenames in os.walk(repo_root):
                 dirnames[:] = sorted(d for d in dirnames if d not in ignored_dirs)
                 for fname in sorted(filenames):
-                    if len(seen) >= max_files:
-                        break
                     fp = Path(dirpath) / fname
                     if fp.suffix.lower() not in suffixes:
                         continue
+                    if len(seen) >= max_files:
+                        truncated = True
+                        break
                     try:
                         rel = fp.relative_to(repo_root).as_posix()
                         st = fp.stat()
@@ -347,9 +351,9 @@ class LocalEmbeddingStore:
                             rel, text, mtime_ns=st.st_mtime_ns, size=st.st_size, _commit=False
                         )
                         indexed += 1
-                if len(seen) >= max_files:
+                if truncated:
                     break
-            removed = [p for p in known if p not in seen]
+            removed = [] if truncated else [p for p in known if p not in seen]
             if removed:
                 self._conn.executemany(
                     "DELETE FROM embeddings WHERE path = ?", [(p,) for p in removed]
@@ -430,6 +434,8 @@ class LocalEmbeddingStore:
                         vec = _normalize([float(x) for x in json.loads(str(row["vector_json"]))])
                     except Exception:
                         continue
+                if len(self._vec_cache) >= 2048:
+                    self._vec_cache.pop(next(iter(self._vec_cache)), None)
                 self._vec_cache[path] = (chash, backend, vec)
             candidates.append((path, backend, vec))
         matrix: Any | None = None

@@ -186,19 +186,26 @@
       $("btn-rename-apply").disabled = false;
     };
     $("btn-rename-apply").onclick = async () => {
+      const btn = $("btn-rename-apply");
+      if (btn.disabled) return;
       const nextName = $("rename-new-input").value.trim();
-      const { ok, data } = await api("/api/ide/rename", {
-        method: "POST",
-        body: JSON.stringify({
-          old_name: renameTargetSym,
-          new_name: nextName,
-          dry_run: false,
-          approved: true,
-        }),
-      });
-      if (!ok) return toast(data.error || "Rename failed");
-      $("rename-modal").classList.add("hidden");
-      onRenamed(data.applied_files || [], renameTargetSym, nextName, Number(data.total_edits || 0));
+      btn.disabled = true;
+      try {
+        const { ok, data } = await api("/api/ide/rename", {
+          method: "POST",
+          body: JSON.stringify({
+            old_name: renameTargetSym,
+            new_name: nextName,
+            dry_run: false,
+            approved: true,
+          }),
+        });
+        if (!ok) return toast(data.error || "Rename failed");
+        $("rename-modal").classList.add("hidden");
+        onRenamed(data.applied_files || [], renameTargetSym, nextName, Number(data.total_edits || 0));
+      } finally {
+        btn.disabled = false;
+      }
     };
 
     return {

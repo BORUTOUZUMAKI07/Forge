@@ -108,7 +108,15 @@ class OpenRouterProvider(ModelProvider):
         completion_tokens = int(usage.get("completion_tokens") or 0)
         total_tokens = int(usage.get("total_tokens") or 0)
         raw_cost = usage.get("cost")
-        cost_usd = float(raw_cost) if isinstance(raw_cost, int | float) else None
+        cost_usd = (
+            float(raw_cost)
+            if (
+                not isinstance(raw_cost, bool)
+                and isinstance(raw_cost, int | float)
+                and raw_cost >= 0
+            )
+            else None
+        )
 
         estimated = False
         if total_tokens == 0:
@@ -161,6 +169,7 @@ class OpenRouterProvider(ModelProvider):
             "Content-Type": "application/json",
             "X-Title": "forge-agent",
         }
+        client, _ = self._get_client(timeout_seconds)
         return stream_openai_compatible(
             provider_name=self.name,
             url=f"{self._base_url}/chat/completions",
@@ -170,7 +179,7 @@ class OpenRouterProvider(ModelProvider):
             chosen_model=chosen_model,
             timeout_seconds=timeout_seconds,
             on_delta=on_delta,
-            client=self._client,
+            client=client,
             raise_http_error=self._raise_http_error,
         )
 
@@ -191,6 +200,7 @@ class OpenRouterProvider(ModelProvider):
                 retryable=False,
                 hint="Set OPENROUTER_API_KEY in .env or environment.",
             )
+        client, _ = self._get_client(timeout_seconds)
         return complete_openai_with_tools(
             provider_name=self.name,
             api_key=self._api_key,
@@ -201,7 +211,7 @@ class OpenRouterProvider(ModelProvider):
             temperature=temperature,
             max_tokens=max_tokens,
             timeout_seconds=timeout_seconds,
-            client=self._client,
+            client=client,
             raise_http_error=self._raise_http_error,
             extra_headers={"X-Title": "forge-agent"},
         )
@@ -224,6 +234,7 @@ class OpenRouterProvider(ModelProvider):
                 retryable=False,
                 hint="Set OPENROUTER_API_KEY in .env or environment.",
             )
+        client, _ = self._get_client(timeout_seconds)
         return stream_openai_provider_with_tools(
             provider_name=self.name,
             api_key=self._api_key,
@@ -235,7 +246,7 @@ class OpenRouterProvider(ModelProvider):
             max_tokens=max_tokens,
             timeout_seconds=timeout_seconds,
             on_delta=on_delta,
-            client=self._client,
+            client=client,
             raise_http_error=self._raise_http_error,
             extra_headers={"X-Title": "forge-agent"},
         )

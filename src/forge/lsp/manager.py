@@ -65,14 +65,15 @@ class LSPManager:
 
     def _sync_document(self, client: LSPClient, full: Path, lang_id: str, text: str) -> None:
         uri = _norm_uri(full.as_uri())
-        if uri not in self._doc_versions:
-            client.did_open(full, lang_id, text)
-            self._doc_versions[uri] = 1
-            self._open_paths[uri] = (client, full)
-        else:
-            next_ver = self._doc_versions[uri] + 1
-            client.did_change(full, next_ver, text)
-            self._doc_versions[uri] = next_ver
+        with self._lock:
+            if uri not in self._doc_versions:
+                client.did_open(full, lang_id, text)
+                self._doc_versions[uri] = 1
+                self._open_paths[uri] = (client, full)
+            else:
+                next_ver = self._doc_versions[uri] + 1
+                client.did_change(full, next_ver, text)
+                self._doc_versions[uri] = next_ver
 
     def _get_or_start(self, suffix: str) -> LSPClient | None:
         key = suffix.lower()
@@ -250,20 +251,23 @@ class LSPManager:
         return {"engine": "unavailable", "path": rel_path, "symbols": []}
 
     def close(self) -> None:
-        for client, path in self._open_paths.values():
+        with self._lock:
+            open_snapshot = list(self._open_paths.values())
+            self._open_paths.clear()
+            self._doc_versions.clear()
+            clients_snapshot = [*self._clients_by_server.values(), *self._clients.values()]
+            self._clients_by_server.clear()
+            self._clients.clear()
+            self._unavailable_suffixes.clear()
+            self._failed_cmds.clear()
+        for client, path in open_snapshot:
             with contextlib.suppress(Exception):
                 client.did_close(path)
-        self._open_paths.clear()
-        self._doc_versions.clear()
         seen: set[int] = set()
-        for client in (*self._clients_by_server.values(), *self._clients.values()):
+        for client in clients_snapshot:
             cid = id(client)
             if cid in seen:
                 continue
             seen.add(cid)
             with contextlib.suppress(Exception):
                 client.close()
-        self._clients_by_server.clear()
-        self._clients.clear()
-        self._unavailable_suffixes.clear()
-        self._failed_cmds.clear()

@@ -138,19 +138,30 @@ class _MultiTurnNativeMock(ModelProvider):
                 ),
                 [ToolCall(id="tc_read_42", name="read_file", arguments={"path": "calc.py"})],
             )
+        if len(self.received_messages) == 2:
+            return (
+                ModelResponse(
+                    text="Applying fix",
+                    provider=self.name,
+                    model=self.default_model,
+                    total_tokens=15,
+                    latency_ms=1,
+                ),
+                [
+                    ToolCall(
+                        id="tc_patch_99", name="apply_patch", arguments={"unified_diff": self._diff}
+                    )
+                ],
+            )
         return (
             ModelResponse(
-                text="Applying fix",
+                text=json.dumps({"action": "verify", "summary": "verify fix"}),
                 provider=self.name,
                 model=self.default_model,
-                total_tokens=15,
+                total_tokens=10,
                 latency_ms=1,
             ),
-            [
-                ToolCall(
-                    id="tc_patch_99", name="apply_patch", arguments={"unified_diff": self._diff}
-                )
-            ],
+            [],
         )
 
 
@@ -186,7 +197,7 @@ def test_agent_loop_sends_native_assistant_and_tool_result_messages_with_ids(
         agent.close()
 
     assert verdict.status == VerdictStatus.VERIFIED_PASS
-    assert len(mock.received_messages) == 2
+    assert len(mock.received_messages) == 3
     turn2 = mock.received_messages[1]
     assistant_msgs = [m for m in turn2 if m.role == "assistant" and m.tool_calls]
     tool_msgs = [m for m in turn2 if m.role == "tool"]

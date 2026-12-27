@@ -156,6 +156,19 @@ class ForgeStore:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.executescript(SCHEMA_SQL)
+            ver_row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if ver_row is not None:
+                try:
+                    existing_ver = int(str(ver_row["value"]))
+                except ValueError:
+                    existing_ver = SCHEMA_VERSION
+                if existing_ver > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema version {existing_ver} is newer than supported version "
+                        f"{SCHEMA_VERSION}. Upgrade Forge before opening {db_path}."
+                    )
             self._conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),

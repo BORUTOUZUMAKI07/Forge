@@ -323,11 +323,41 @@ def _split_safe_and_chain(command: str, env: dict[str, str]) -> list[list[str]] 
 
 
 def _split_safe_pipeline(command: str, env: dict[str, str]) -> list[list[str]] | None:
-    """Split simple `cmd1 | cmd2` pipelines where every stage runs with `shell=False`."""
+    """Split quote-aware `cmd1 | cmd2` pipelines where every stage runs with `shell=False`."""
     if "|" not in command or "||" in command or "&&" in command:
         return None
-    parts = [p.strip() for p in command.split("|")]
-    if len(parts) < 2 or any(not p for p in parts):
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            elif ch == "\\" and quote == '"' and os.name != "nt" and i + 1 < len(command):
+                i += 1
+                buf.append(command[i])
+        elif ch in {'"', "'"}:
+            quote = ch
+            buf.append(ch)
+        elif ch == "|":
+            seg = "".join(buf).strip()
+            if not seg:
+                return None
+            parts.append(seg)
+            buf.clear()
+        else:
+            buf.append(ch)
+        i += 1
+    if quote is not None:
+        return None
+    tail = "".join(buf).strip()
+    if not tail:
+        return None
+    parts.append(tail)
+    if len(parts) < 2:
         return None
     stages: list[list[str]] = []
     for part in parts:
@@ -353,6 +383,7 @@ def _exec_safe_pipeline(
     timed_out = False
     with WindowsJobObject() as job:
         prev_stdout: Any = None
+        all_joined = True
         try:
             for idx, argv in enumerate(stages):
                 is_last = idx == len(stages) - 1
@@ -379,7 +410,6 @@ def _exec_safe_pipeline(
             deadline = time.monotonic() + max(0.0, timeout_seconds)
             max_buf = 200_000
             stderr_bufs: list[list[str]] = [[] for _ in procs]
-            stderr_lens: list[int] = [0 for _ in procs]
             stdout_buf: list[str] = []
             stdout_len = 0
             buf_lock = threading.Lock()
@@ -406,6 +436,7 @@ def _exec_safe_pipeline(
                                     stdout_len -= len(bucket.pop(0))
 
             for idx, p in enumerate(procs):
+                all_joined = False
                 t_err = threading.Thread(
                     target=_drain, args=(p.stderr, stderr_bufs[idx], [0]), daemon=True
                 )
@@ -459,7 +490,7 @@ def _exec_safe_pipeline(
                         p.wait(timeout=2.0)
                 # Only close pipes when reader threads have exited; otherwise closing a
                 # BufferedReader blocked in read() can deadlock on Python's internal lock.
-                if "all_joined" not in locals() or all_joined:
+                if all_joined:
                     for pipe in (p.stdout, p.stderr, p.stdin):
                         if pipe is not None:
                             with contextlib.suppress(OSError):

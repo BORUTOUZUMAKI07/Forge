@@ -67,9 +67,13 @@ _BLOCKED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)\bgit\b[^|;&]*(?:--ext-diff|--textconv|--no-index|--exec-path(?:=|\s+)|--output(?:=|\s+)|\bcore\.hooksPath|\bcore\.pager=|\s-c(?:\s+\S+|[^\s-]\S*))"
+            r"(?i)\bgit\b[^|;&]*(?:--ext-diff|--textconv|--no-index|--exec-path(?:=|\s+)|--output(?:=|\s+)|\bcore\.hooksPath|\bcore\.pager=)"
         ),
         "git config/external-diff/file-output command override",
+    ),
+    (
+        re.compile(r"(?i:\bgit\b)[^|;&]*\s-c(?:\s+\S+|[^\s-]\S*)"),
+        "git config -c override is blocked by policy",
     ),
     (re.compile(r"(?i)\bxargs\b"), "xargs arbitrary command execution"),
     (
@@ -211,11 +215,13 @@ _CHAIN_OPERATORS = re.compile(r"(?:&&|\|\||[;|&`<>()\r\n]|\$\()")
 
 
 def _tokenize_command(cmd: str) -> list[str]:
+    import os
+
     try:
-        tokens = shlex.split(cmd, posix=True)
+        tokens = shlex.split(cmd, posix=(os.name != "nt"))
     except ValueError:
         tokens = cmd.split()
-    return [t.lower() for t in tokens]
+    return [t.strip('"').strip("'").lower() for t in tokens]
 
 
 def classify_command(

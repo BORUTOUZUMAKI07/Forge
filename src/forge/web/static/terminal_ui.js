@@ -64,6 +64,7 @@
         const inst = ensureXterm();
         const dims = inst ? inst.fit() : { cols: 120, rows: 30 };
         const r = await api("/api/pty/start", { method: "POST", body: JSON.stringify(dims) });
+        if (termMode !== "pty") return;
         if (!r.ok) {
           const msg = `[pty unavailable] ${r.data.error || "failed"}`;
           if (inst) inst.write(`\r\n${msg}\r\n`);
