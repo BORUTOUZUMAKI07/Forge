@@ -75,11 +75,28 @@ def validate_workflows(root: Path = ROOT) -> None:
         raise AssertionError("forge-pr-bot.yml must use --body-file for clean Markdown comments")
 
 
+def validate_web_ide_vendor(root: Path = ROOT) -> None:
+    cm6 = root / "src" / "forge" / "web" / "static" / "vendor" / "cm6.js"
+    if not cm6.is_file() or cm6.stat().st_size == 0:
+        raise AssertionError(f"Missing or empty CodeMirror 6 bundle: {cm6}")
+    node = shutil.which("node")
+    if node:
+        proc = subprocess.run(
+            [node, "--check", str(cm6)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"node --check failed for {cm6}:\n{proc.stderr}")
+
+
 def main() -> int:
     validate_vscode_extension()
     validate_website()
+    validate_web_ide_vendor()
     validate_workflows()
-    print("Asset validation PASS (VS Code extension, website, GitHub workflows).")
+    print("Asset validation PASS (VS Code extension, website, CM6 vendor, GitHub workflows).")
     return 0
 
 

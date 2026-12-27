@@ -70,35 +70,47 @@ def run_browser_check(
                 "Install with: uv pip install playwright && playwright install chromium"
             ),
         }
-    from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+    from playwright.sync_api import sync_playwright
 
     console_errors: list[str] = []
     page_errors: list[str] = []
     status_code: int | None = None
     title = ""
     saved_screenshot = ""
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
-        try:
-            page = browser.new_page()
-            page.on(
-                "console",
-                lambda msg: (
-                    console_errors.append(redact_text(msg.text[:300]))
-                    if msg.type == "error"
-                    else None
-                ),
-            )
-            page.on("pageerror", lambda err: page_errors.append(redact_text(str(err)[:300])))
-            resp = page.goto(safe_url, timeout=timeout_ms, wait_until="domcontentloaded")
-            status_code = resp.status if resp is not None else None
-            title = redact_text(page.title())
-            if screenshot_path is not None:
-                screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-                page.screenshot(path=str(screenshot_path), full_page=True)
-                saved_screenshot = str(screenshot_path)
-        finally:
-            browser.close()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.on(
+                    "console",
+                    lambda msg: (
+                        console_errors.append(redact_text(msg.text[:300]))
+                        if msg.type == "error"
+                        else None
+                    ),
+                )
+                page.on("pageerror", lambda err: page_errors.append(redact_text(str(err)[:300])))
+                resp = page.goto(safe_url, timeout=timeout_ms, wait_until="domcontentloaded")
+                status_code = resp.status if resp is not None else None
+                title = redact_text(page.title())
+                if screenshot_path is not None:
+                    screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+                    page.screenshot(path=str(screenshot_path), full_page=True)
+                    saved_screenshot = str(screenshot_path)
+            finally:
+                browser.close()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "url": safe_url,
+            "status_code": status_code,
+            "title": title,
+            "console_errors": console_errors[:20],
+            "page_errors": page_errors[:20],
+            "screenshot_path": saved_screenshot,
+            "error": redact_text(str(exc)[:300]),
+        }
     ok = (status_code is None or status_code < 400) and not page_errors
     return {
         "ok": ok,

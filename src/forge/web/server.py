@@ -214,14 +214,24 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
 
             if path.startswith("/static/"):
                 rel = path[len("/static/") :]
-                if ".." in rel or "/" in rel or "\\" in rel:
+                if not rel or ".." in rel or "\\" in rel or rel.startswith("/"):
                     self._send_json({"error": "Invalid static path."}, status=HTTPStatus.FORBIDDEN)
                     return
-                target = (_STATIC_DIR / rel).resolve()
-                if not target.is_file() or target.parent != _STATIC_DIR.resolve():
+                parts = rel.split("/")
+                if len(parts) > 2 or (len(parts) == 2 and parts[0] != "vendor"):
+                    self._send_json({"error": "Invalid static path."}, status=HTTPStatus.FORBIDDEN)
+                    return
+                static_root = _STATIC_DIR.resolve()
+                target = (static_root / rel).resolve()
+                if not target.is_file() or not target.is_relative_to(static_root):
                     self._send_json({"error": "Not found."}, status=HTTPStatus.NOT_FOUND)
                     return
-                ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+                if target.suffix == ".js":
+                    ctype = "text/javascript; charset=utf-8"
+                elif target.suffix == ".css":
+                    ctype = "text/css; charset=utf-8"
+                else:
+                    ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
                 self._send_bytes(target.read_bytes(), ctype)
                 return
 
@@ -379,6 +389,12 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/api/settings":
                 self._send_json(_read_safe_env_status(repo))
+                return
+            if path == "/api/pty/status":
+                self._send_json(ws.pty_status())
+                return
+            if path == "/api/pty/read":
+                self._send_json(ws.pty_read())
                 return
             self._send_json({"error": "Unknown API endpoint."}, status=HTTPStatus.NOT_FOUND)
 
@@ -558,6 +574,37 @@ def _make_handler(server_ref: ForgeWebServer) -> type[BaseHTTPRequestHandler]:
                     cmd, approved=bool(body.get("approved", False))
                 )
                 self._send_json(payload, status=status_code)
+                return
+            if path == "/api/pty/start":
+                try:
+                    cols = int(body.get("cols") or 120)
+                    rows = int(body.get("rows") or 30)
+                except (TypeError, ValueError):
+                    cols, rows = 120, 30
+                status_code, payload = ws.pty_start(cols=cols, rows=rows)
+                self._send_json(payload, status=status_code)
+                return
+            if path == "/api/pty/write":
+                data = body.get("data")
+                if not isinstance(data, str):
+                    self._send_json(
+                        {"ok": False, "error": "string data is required"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                status_code, payload = ws.pty_write(data)
+                self._send_json(payload, status=status_code)
+                return
+            if path == "/api/pty/resize":
+                try:
+                    cols = int(body.get("cols") or 120)
+                    rows = int(body.get("rows") or 30)
+                except (TypeError, ValueError):
+                    cols, rows = 120, 30
+                self._send_json(ws.pty_resize(cols, rows))
+                return
+            if path == "/api/pty/stop":
+                self._send_json(ws.pty_stop())
                 return
             self._send_json({"error": "Unknown API endpoint."}, status=HTTPStatus.NOT_FOUND)
 

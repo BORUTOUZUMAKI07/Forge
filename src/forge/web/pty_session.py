@@ -1,0 +1,198 @@
+"""Interactive PTY terminal session backend (`pywinpty` ConPTY on Windows, stdlib `pty` on Unix)."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import shutil
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+_MAX_SCROLLBACK = 64_000
+_ANSI_CSI_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|\x07"
+)
+
+
+def is_pty_available() -> bool:
+    """Return True when a real interactive PTY backend is available on this host."""
+    if sys.platform == "win32":
+        import importlib.util
+
+        return importlib.util.find_spec("winpty") is not None
+    return True
+
+
+def _strip_control(text: str) -> str:
+    return _ANSI_CSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+class InteractivePTYSession:
+    """Thread-safe interactive PTY wrapper with bounded scrollback buffer."""
+
+    def __init__(self, cwd: Path, *, cols: int = 120, rows: int = 30) -> None:
+        self.cwd = cwd.resolve()
+        self.cols = max(20, min(cols, 400))
+        self.rows = max(5, min(rows, 200))
+        self._lock = threading.Lock()
+        self._buffer = ""
+        self._closed = True
+        self._proc: Any = None
+        self._master_fd: int | None = None
+        self._reader: threading.Thread | None = None
+
+    @property
+    def is_alive(self) -> bool:
+        with self._lock:
+            return not self._closed
+
+    def start(self) -> tuple[bool, str]:
+        with self._lock:
+            if not self._closed:
+                return True, "PTY already running."
+            if not is_pty_available():
+                return False, "Interactive PTY requires optional `pywinpty` on Windows."
+            self._buffer = ""
+            try:
+                if sys.platform == "win32":
+                    from winpty import PtyProcess
+
+                    shell = shutil.which("powershell.exe") or shutil.which("cmd.exe") or "cmd.exe"
+                    spawn_cmd = (
+                        f"{shell} -NoLogo -NoProfile"
+                        if shell.lower().endswith("powershell.exe")
+                        else shell
+                    )
+                    self._proc = PtyProcess.spawn(
+                        spawn_cmd,
+                        cwd=str(self.cwd),
+                        dimensions=(self.rows, self.cols),
+                    )
+                else:
+                    import fcntl
+                    import pty
+                    import struct
+                    import subprocess
+                    import termios
+
+                    master_fd, slave_fd = pty.openpty()
+                    fcntl.ioctl(
+                        slave_fd,
+                        termios.TIOCSWINSZ,
+                        struct.pack("HHHH", self.rows, self.cols, 0, 0),
+                    )
+                    shell = os.environ.get("SHELL") or shutil.which("bash") or "/bin/sh"
+                    self._proc = subprocess.Popen(
+                        [shell],
+                        cwd=str(self.cwd),
+                        stdin=slave_fd,
+                        stdout=slave_fd,
+                        stderr=slave_fd,
+                        close_fds=True,
+                        start_new_session=True,
+                    )
+                    os.close(slave_fd)
+                    self._master_fd = master_fd
+                self._closed = False
+            except Exception as exc:
+                self._closed = True
+                return False, f"Failed to start PTY: {exc}"
+
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+        return True, "Interactive PTY started."
+
+    def _append(self, chunk: str) -> None:
+        cleaned = _strip_control(chunk)
+        if not cleaned:
+            return
+        with self._lock:
+            self._buffer += cleaned
+            if len(self._buffer) > _MAX_SCROLLBACK:
+                self._buffer = self._buffer[-_MAX_SCROLLBACK:]
+
+    def _read_loop(self) -> None:
+        try:
+            if sys.platform == "win32":
+                while self.is_alive and self._proc is not None:
+                    try:
+                        data = self._proc.read(4096)
+                    except EOFError:
+                        break
+                    except Exception:
+                        break
+                    if not data:
+                        break
+                    self._append(str(data))
+            else:
+                fd = self._master_fd
+                while self.is_alive and fd is not None:
+                    try:
+                        raw = os.read(fd, 4096)
+                    except OSError:
+                        break
+                    if not raw:
+                        break
+                    self._append(raw.decode("utf-8", errors="replace"))
+        finally:
+            with self._lock:
+                self._closed = True
+
+    def write(self, data: str) -> bool:
+        with self._lock:
+            if self._closed or self._proc is None:
+                return False
+            try:
+                if sys.platform == "win32":
+                    self._proc.write(data)
+                elif self._master_fd is not None:
+                    os.write(self._master_fd, data.encode("utf-8"))
+                return True
+            except Exception:
+                return False
+
+    def read_output(self) -> str:
+        with self._lock:
+            out = self._buffer
+            self._buffer = ""
+            return out
+
+    def resize(self, cols: int, rows: int) -> None:
+        self.cols = max(20, min(cols, 400))
+        self.rows = max(5, min(rows, 200))
+        with self._lock:
+            if self._closed or self._proc is None:
+                return
+            with contextlib.suppress(Exception):
+                if sys.platform == "win32":
+                    self._proc.setwinsize(self.rows, self.cols)
+                elif self._master_fd is not None:
+                    import fcntl
+                    import struct
+                    import termios
+
+                    fcntl.ioctl(
+                        self._master_fd,
+                        termios.TIOCSWINSZ,
+                        struct.pack("HHHH", self.rows, self.cols, 0, 0),
+                    )
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            proc = self._proc
+            fd = self._master_fd
+            self._proc = None
+            self._master_fd = None
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                if hasattr(proc, "terminate"):
+                    proc.terminate()
+                elif hasattr(proc, "close"):
+                    proc.close()

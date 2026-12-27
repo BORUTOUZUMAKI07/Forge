@@ -9,10 +9,14 @@
   });
 
   // Theme (persisted)
+  let cmEditor = null;
+  let termMode = "policy";
+  let ptyPollTimer = null;
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("forge_theme", theme);
     $("theme-ico").innerHTML = Icons.svg(theme === "dark" ? "sun" : "moon", 14);
+    if (cmEditor) cmEditor.setTheme(theme);
   }
   applyTheme(localStorage.getItem("forge_theme") || "dark");
   $("btn-theme").onclick = () => {
@@ -256,8 +260,40 @@
       .join("");
     $("sb-file-info").textContent = `${cached.lang} · ${lines.length} lines`;
     $("code-editor").value = cached.content;
-    syncEditOverlay(true);
+    if (window.ForgeCM6) {
+      ensureCM6(cached.content, cached.lang);
+      cmEditor.setDiagnostics([]);
+    } else {
+      syncEditOverlay(true);
+    }
     syncEditModeUI();
+  }
+
+  function ensureCM6(content, lang) {
+    if (!window.ForgeCM6) return null;
+    if (!cmEditor) {
+      cmEditor = window.ForgeCM6.createEditor($("cm6-host"), {
+        doc: content,
+        lang,
+        theme: document.documentElement.getAttribute("data-theme") || "dark",
+        onChange: () => {
+          const rel = getActiveFilePath();
+          if (!rel) return;
+          dirtyFiles.add(rel);
+          syncEditModeUI();
+          renderTabs();
+        },
+        onSave: () => saveActiveFile(),
+      });
+    } else {
+      cmEditor.setLang(lang);
+      cmEditor.setValue(content);
+    }
+    return cmEditor;
+  }
+
+  function getEditorValue() {
+    return cmEditor ? cmEditor.getValue() : $("code-editor").value;
   }
 
   function syncEditOverlay(immediate = false) {
@@ -294,8 +330,10 @@
   function syncEditModeUI() {
     const activePath = getActiveFilePath();
     const isDirty = Boolean(activePath && dirtyFiles.has(activePath));
+    const useCM6 = Boolean(window.ForgeCM6);
     $("code-scroll").classList.toggle("hidden", editMode);
-    $("code-edit-wrap").classList.toggle("hidden", !editMode);
+    $("cm6-host").classList.toggle("hidden", !editMode || !useCM6);
+    $("code-edit-wrap").classList.toggle("hidden", !editMode || useCM6);
     $("btn-edit-mode").classList.toggle("on", editMode);
     $("btn-save-file").classList.toggle("hidden", !editMode && !isDirty);
   }
@@ -303,7 +341,7 @@
   async function saveActiveFile() {
     const rel = getActiveFilePath();
     if (!rel) return;
-    const content = $("code-editor").value;
+    const content = getEditorValue();
     const r = await api("/api/file/save", {
       method: "POST",
       body: JSON.stringify({ path: rel, content }),
@@ -333,6 +371,7 @@
       return;
     }
     const items = data.diagnostics || [];
+    if (cmEditor) cmEditor.setDiagnostics(items);
     if (!items.length) {
       if (quietOk) { strip.classList.add("hidden"); return; }
       strip.classList.remove("hidden");
@@ -962,7 +1001,10 @@
     if (!getActiveFilePath()) return toast("Open a file first.");
     editMode = !editMode;
     syncEditModeUI();
-    if (editMode) $("code-editor").focus();
+    if (editMode) {
+      if (cmEditor) cmEditor.focus();
+      else $("code-editor").focus();
+    }
   };
   $("btn-save-file").onclick = saveActiveFile;
   $("btn-check-diags").onclick = () => {
@@ -1187,13 +1229,67 @@
     toast("Saved rules & memory.");
   };
 
-  // Terminal
+  // Terminal (Policy-gated + optional interactive PTY)
+  const stopPTYPoll = () => {
+    if (ptyPollTimer) { clearInterval(ptyPollTimer); ptyPollTimer = null; }
+  };
+  const pollPTY = async () => {
+    const { ok, data } = await api("/api/pty/read");
+    if (!ok) return;
+    if (data.output) {
+      const out = $("term-output");
+      out.textContent += data.output;
+      out.scrollTop = out.scrollHeight;
+    }
+  };
+  const setTermMode = async (mode) => {
+    termMode = mode;
+    $("term-mode-policy").classList.toggle("active", mode === "policy");
+    $("term-mode-pty").classList.toggle("active", mode === "pty");
+    $("btn-pty-ctrlc").classList.toggle("hidden", mode !== "pty");
+    $("btn-pty-stop").classList.toggle("hidden", mode !== "pty");
+    if (mode === "pty") {
+      const r = await api("/api/pty/start", { method: "POST", body: JSON.stringify({ cols: 120, rows: 30 }) });
+      const out = $("term-output");
+      if (!r.ok) {
+        out.textContent += `\n[pty unavailable] ${r.data.error || "failed"}\n`;
+        out.scrollTop = out.scrollHeight;
+        setTermMode("policy");
+        return;
+      }
+      out.textContent += `\n[interactive PTY active — real shell session]\n`;
+      out.scrollTop = out.scrollHeight;
+      stopPTYPoll();
+      ptyPollTimer = setInterval(pollPTY, 220);
+      pollPTY();
+    } else {
+      stopPTYPoll();
+    }
+  };
+  $("term-mode-policy").onclick = () => setTermMode("policy");
+  $("term-mode-pty").onclick = () => setTermMode("pty");
+  $("btn-pty-ctrlc").onclick = () => api("/api/pty/write", { method: "POST", body: JSON.stringify({ data: "\x03" }) });
+  $("btn-pty-stop").onclick = async () => {
+    stopPTYPoll();
+    await api("/api/pty/stop", { method: "POST" });
+    $("term-output").textContent += "\n[PTY stopped]\n";
+    setTermMode("policy");
+  };
   $("btn-terminal").onclick = () => {
     const hidden = $("terminal-drawer").classList.toggle("hidden");
     $("btn-terminal").classList.toggle("active", !hidden);
-    if (!hidden) $("term-input").focus();
+    if (!hidden) {
+      $("term-input").focus();
+      if (termMode === "pty" && !ptyPollTimer) ptyPollTimer = setInterval(pollPTY, 220);
+    } else {
+      stopPTYPoll();
+    }
   };
-  $("btn-close-terminal").onclick = () => { $("terminal-drawer").classList.add("hidden"); $("btn-terminal").classList.remove("active"); };
+  $("btn-close-terminal").onclick = () => {
+    stopPTYPoll();
+    $("terminal-drawer").classList.add("hidden");
+    $("btn-terminal").classList.remove("active");
+  };
   $("btn-clear-terminal").onclick = () => ($("term-output").textContent = "");
   const runTerm = async () => {
     const cmd = $("term-input").value.trim();
@@ -1202,6 +1298,15 @@
     termHistIdx = termHistory.length;
     $("term-input").value = "";
     const out = $("term-output");
+    if (termMode === "pty") {
+      const r = await api("/api/pty/write", { method: "POST", body: JSON.stringify({ data: cmd + "\r" }) });
+      if (!r.ok) {
+        out.textContent += `\n[pty error] ${r.data.error || "write failed"}\n`;
+        out.scrollTop = out.scrollHeight;
+      }
+      setTimeout(pollPTY, 120);
+      return;
+    }
     out.textContent += `\n${$("term-cwd").textContent} ❯ ${cmd}\n`;
     const r = await api("/api/terminal", { method: "POST", body: JSON.stringify({ command: cmd }) });
     if (r.data.cwd) $("term-cwd").textContent = r.data.cwd;

@@ -315,6 +315,8 @@ kbd {
 
 /* Code Viewer */
 .code-scroll { flex: 1; overflow: auto; background: var(--bg-app); padding-top: 4px; }
+.cm6-host { flex: 1; min-height: 0; overflow: hidden; background: var(--bg-app); }
+.cm6-host .cm-editor { height: 100%; }
 .code-edit-wrap { flex: 1; display: flex; min-height: 0; background: var(--bg-app); overflow: hidden; }
 .code-edit-gutter {
   width: 48px; min-width: 48px; padding: 10px 14px 18px 8px; text-align: right;

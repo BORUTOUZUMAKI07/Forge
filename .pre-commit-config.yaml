@@ -3,11 +3,14 @@ repos:
     rev: v5.0.0
     hooks:
       - id: trailing-whitespace
+        exclude: ^src/forge/web/static/vendor/
       - id: end-of-file-fixer
+        exclude: ^src/forge/web/static/vendor/
       - id: check-yaml
       - id: check-toml
       - id: check-added-large-files
         args: ["--maxkb=500"]
+        exclude: ^src/forge/web/static/vendor/
       - id: detect-private-key
 
   - repo: https://github.com/astral-sh/ruff-pre-commit

@@ -120,6 +120,54 @@ def _ollama_embed(
     return None
 
 
+def _batch_score_vectors(
+    q_vec: tuple[float, ...],
+    candidates: list[tuple[str, str, tuple[float, ...]]],
+    *,
+    matrix: Any | None = None,
+) -> list[tuple[float, str, str]]:
+    """Score candidate unit vectors using cached NumPy BLAS matrix when provided, else fast dot."""
+    if not candidates:
+        return []
+    dim = len(q_vec)
+    if matrix is not None:
+        try:
+            import numpy as np
+
+            qv = np.asarray(q_vec, dtype=np.float32)
+            scores = matrix @ qv
+            return [
+                (float(scores[i]), candidates[i][0], candidates[i][1])
+                for i in range(len(candidates))
+                if float(scores[i]) > 0.0
+            ]
+        except Exception:
+            pass
+    same_dim = [c for c in candidates if len(c[2]) == dim]
+    if not same_dim:
+        return []
+    if len(same_dim) >= 1024:
+        try:
+            import numpy as np
+
+            mat = np.asarray([c[2] for c in same_dim], dtype=np.float32)
+            qv = np.asarray(q_vec, dtype=np.float32)
+            scores = mat @ qv
+            return [
+                (float(scores[i]), same_dim[i][0], same_dim[i][1])
+                for i in range(len(same_dim))
+                if float(scores[i]) > 0.0
+            ]
+        except Exception:
+            pass
+    scored: list[tuple[float, str, str]] = []
+    for path, backend, vec in same_dim:
+        score = _dot(q_vec, vec)
+        if score > 0.0:
+            scored.append((score, path, backend))
+    return scored
+
+
 class LocalEmbeddingStore:
     """SQLite-backed local embedding index with binary BLOB storage and incremental refresh."""
 
@@ -135,6 +183,9 @@ class LocalEmbeddingStore:
         self.ollama_base_url = ollama_base_url.strip()
         self.ollama_embed_model = ollama_embed_model.strip()
         self._vec_cache: dict[str, tuple[str, str, tuple[float, ...]]] = {}
+        self._np_matrix_cache: dict[
+            tuple[str, int], tuple[list[tuple[str, str, tuple[float, ...]]], Any]
+        ] = {}
         self._conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
@@ -181,6 +232,7 @@ class LocalEmbeddingStore:
 
     def close(self) -> None:
         self._vec_cache.clear()
+        self._np_matrix_cache.clear()
         self._conn.close()
 
     def __enter__(self) -> LocalEmbeddingStore:
@@ -239,6 +291,7 @@ class LocalEmbeddingStore:
             self._conn.execute(sql, params)
             self._refresh_terms(rel_path, backend, text)
         self._vec_cache[rel_path] = (chash, backend, unit_vec)
+        self._np_matrix_cache.clear()
         return backend
 
     def _refresh_terms(self, rel_path: str, backend: str, text: str) -> None:
@@ -306,6 +359,8 @@ class LocalEmbeddingStore:
                 )
         for p in removed:
             self._vec_cache.pop(p, None)
+        if removed:
+            self._np_matrix_cache.clear()
         return {"indexed": indexed, "skipped": skipped, "removed": len(removed)}
 
     def search(self, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
@@ -313,6 +368,7 @@ class LocalEmbeddingStore:
         q_backend, q_raw = self._embed(query)
         q_vec = _normalize(q_raw)
         rows: list[sqlite3.Row]
+        is_full_scan = False
         if q_backend == "local-hash-tf":
             q_terms = [
                 _term_id(t) for t, _ in _extract_tokens(query).most_common(_QUERY_TERM_LIMIT)
@@ -337,16 +393,25 @@ class LocalEmbeddingStore:
                         "SELECT 1 FROM embedding_terms LIMIT 1"
                     ).fetchone()
                     if has_terms is None:
+                        is_full_scan = True
                         rows = self._conn.execute(
                             "SELECT path, content_hash, backend, vector_blob, vector_json FROM embeddings"
                         ).fetchall()
             else:
                 return []
         else:
+            is_full_scan = True
             rows = self._conn.execute(
                 "SELECT path, content_hash, backend, vector_blob, vector_json FROM embeddings"
             ).fetchall()
-        scored: list[tuple[float, str, str]] = []
+        if is_full_scan:
+            cache_key = (q_backend, len(q_vec))
+            mat_entry = self._np_matrix_cache.get(cache_key)
+            if mat_entry is not None:
+                scored = _batch_score_vectors(q_vec, mat_entry[0], matrix=mat_entry[1])
+                top = heapq.nsmallest(max(1, limit), scored, key=lambda item: (-item[0], item[1]))
+                return [{"path": p, "score": round(s, 4), "backend": b} for s, p, b in top]
+        candidates: list[tuple[str, str, tuple[float, ...]]] = []
         for row in rows:
             path = str(row["path"])
             chash = str(row["content_hash"])
@@ -366,8 +431,17 @@ class LocalEmbeddingStore:
                     except Exception:
                         continue
                 self._vec_cache[path] = (chash, backend, vec)
-            score = _dot(q_vec, vec)
-            if score > 0.0:
-                scored.append((score, path, backend))
+            candidates.append((path, backend, vec))
+        matrix: Any | None = None
+        if is_full_scan and len(candidates) >= 64:
+            same_dim = [c for c in candidates if len(c[2]) == len(q_vec)]
+            if same_dim:
+                with contextlib.suppress(Exception):
+                    import numpy as np
+
+                    matrix = np.asarray([c[2] for c in same_dim], dtype=np.float32)
+                    candidates = same_dim
+                    self._np_matrix_cache[(q_backend, len(q_vec))] = (candidates, matrix)
+        scored = _batch_score_vectors(q_vec, candidates, matrix=matrix)
         top = heapq.nsmallest(max(1, limit), scored, key=lambda item: (-item[0], item[1]))
         return [{"path": p, "score": round(s, 4), "backend": b} for s, p, b in top]

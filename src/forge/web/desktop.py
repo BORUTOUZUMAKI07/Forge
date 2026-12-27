@@ -29,7 +29,7 @@ def launch_desktop_app(
     thread.start()
     try:
         if is_pywebview_available():
-            import webview  # type: ignore[import-not-found]
+            import webview
 
             wv: Any = webview
             wv.create_window(

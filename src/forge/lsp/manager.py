@@ -224,10 +224,13 @@ class LSPManager:
         from forge.context.polyglot import POLYGLOT_EXTS, extract_polyglot_facts
 
         if suffix in POLYGLOT_EXTS:
+            from forge.context.treesitter import has_treesitter_for
+
             text = full.read_text(encoding="utf-8", errors="replace")
             p_syms, p_imps, p_edges, _ = extract_polyglot_facts(rel_path, suffix, text)
+            engine = "tree_sitter" if has_treesitter_for(suffix) else "lexical_degraded"
             return {
-                "engine": "lexical_degraded",
+                "engine": engine,
                 "path": rel_path,
                 "language": LANGUAGE_IDS.get(suffix, suffix.lstrip(".")),
                 "imports": sorted({i[1] for i in p_imps})[:40],

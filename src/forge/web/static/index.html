@@ -154,6 +154,7 @@
         <div id="code-scroll" class="code-scroll">
           <table id="code-table" class="code-table"><tbody></tbody></table>
         </div>
+        <div id="cm6-host" class="cm6-host hidden"></div>
         <div id="code-edit-wrap" class="code-edit-wrap hidden">
           <div id="code-edit-gutter" class="code-edit-gutter" aria-hidden="true"></div>
           <div class="code-edit-stage">
@@ -341,8 +342,17 @@
   <!-- Terminal Drawer -->
   <section id="terminal-drawer" class="drawer hidden">
     <div class="drawer-head">
-      <span class="row" style="gap:6px"><span data-icon="terminal" data-size="12"></span>Terminal <span id="term-cwd" class="faint mono" style="font-size:10.5px">.</span></span>
+      <span class="row" style="gap:6px">
+        <span data-icon="terminal" data-size="12"></span>Terminal
+        <span id="term-cwd" class="faint mono" style="font-size:10.5px">.</span>
+        <span class="seg" style="margin-left:6px">
+          <button id="term-mode-policy" class="active">Policy</button>
+          <button id="term-mode-pty">PTY</button>
+        </span>
+      </span>
       <div class="row" style="gap:2px">
+        <button id="btn-pty-ctrlc" class="btn sm ghost hidden" title="Send Ctrl+C">Ctrl+C</button>
+        <button id="btn-pty-stop" class="btn sm ghost hidden" title="Stop PTY session">Stop</button>
         <button id="btn-clear-terminal" class="btn sm ghost">Clear</button>
         <button id="btn-close-terminal" class="icon-btn xs"><span data-icon="x" data-size="12"></span></button>
       </div>
@@ -431,6 +441,7 @@
 
   <script src="/static/icons.js"></script>
   <script src="/static/markdown.js"></script>
+  <script src="/static/vendor/cm6.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

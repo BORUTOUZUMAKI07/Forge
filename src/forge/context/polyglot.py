@@ -586,8 +586,17 @@ def extract_polyglot_facts(
     *,
     max_refs: int = 2000,
 ) -> tuple[list[PolySymbol], list[PolyImport], list[PolyEdge], list[PolyRef]]:
-    """Extract symbols, imports, scoped call edges, and capped/deduped refs for 13 languages."""
+    """Extract symbols, imports, scoped call edges, and capped/deduped refs.
+
+    Uses compiled `tree-sitter` AST parsing when the optional `[ast]` extra is
+    installed; falls back seamlessly to the built-in lexical analyzer otherwise.
+    """
     ext = suffix.lower()
+    from forge.context.treesitter import extract_treesitter_facts
+
+    ts_result = extract_treesitter_facts(rel_path, ext, source, max_refs=max_refs)
+    if ts_result is not None:
+        return ts_result
     patterns = _DECL_PATTERNS.get(ext)
     if not patterns:
         return [], [], [], []

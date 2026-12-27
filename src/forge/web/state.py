@@ -21,6 +21,7 @@ from forge.types import FinalVerdict, RunMode
 from forge.web.events import EventHub, InteractiveApprovalBridge
 from forge.web.fs_utils import _IGNORED_TREE_DIRS, strip_ansi
 from forge.web.git_ops import DiffHunk, apply_single_hunk, get_structured_diff_hunks
+from forge.web.pty_session import InteractivePTYSession, is_pty_available
 
 _MAX_CHAT_TURNS = 8
 
@@ -55,6 +56,8 @@ class WorkbenchState:
 
         self._term_lock = threading.Lock()
         self._term_cwd = self.repo_root
+        self._pty_lock = threading.Lock()
+        self._pty: InteractivePTYSession | None = None
 
         self._lsp_lock = threading.Lock()
         self._lsp: LSPManager | None = None
@@ -63,6 +66,7 @@ class WorkbenchState:
 
     def close(self) -> None:
         self.cancel()
+        self.pty_stop()
         with self._lsp_lock:
             if self._lsp is not None:
                 with contextlib.suppress(Exception):
@@ -156,6 +160,79 @@ class WorkbenchState:
             store = self._emb_store
             store.index_repo_incremental(self.repo_root, ignored_dirs=_IGNORED_TREE_DIRS)
             return store.search(query, limit=12)
+
+    def pty_status(self) -> dict[str, Any]:
+        with self._pty_lock:
+            alive = self._pty is not None and self._pty.is_alive
+        return {"available": is_pty_available(), "running": alive}
+
+    def pty_start(self, *, cols: int = 120, rows: int = 30) -> tuple[int, dict[str, Any]]:
+        if not is_pty_available():
+            return HTTPStatus.NOT_IMPLEMENTED, {
+                "ok": False,
+                "available": False,
+                "error": "Interactive PTY requires optional `pywinpty` on Windows (`pip install forge-agent[pty]`).",
+            }
+        with self._pty_lock:
+            if self._pty is not None and self._pty.is_alive:
+                return HTTPStatus.OK, {
+                    "ok": True,
+                    "running": True,
+                    "message": "PTY already running.",
+                }
+            session = InteractivePTYSession(self.repo_root, cols=cols, rows=rows)
+            ok, msg = session.start()
+            if not ok:
+                return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                    "ok": False,
+                    "running": False,
+                    "error": msg,
+                }
+            self._pty = session
+        return HTTPStatus.OK, {"ok": True, "running": True, "message": msg}
+
+    def pty_write(self, data: str) -> tuple[int, dict[str, Any]]:
+        with self._pty_lock:
+            session = self._pty
+        if session is None or not session.is_alive:
+            return HTTPStatus.CONFLICT, {"ok": False, "error": "PTY is not running."}
+        ok = session.write(data)
+        return (
+            (HTTPStatus.OK, {"ok": True})
+            if ok
+            else (
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "error": "Failed to write to PTY."},
+            )
+        )
+
+    def pty_read(self) -> dict[str, Any]:
+        with self._pty_lock:
+            session = self._pty
+        if session is None:
+            return {"available": is_pty_available(), "running": False, "output": ""}
+        return {
+            "available": is_pty_available(),
+            "running": session.is_alive,
+            "output": session.read_output(),
+        }
+
+    def pty_resize(self, cols: int, rows: int) -> dict[str, Any]:
+        with self._pty_lock:
+            session = self._pty
+        if session is not None and session.is_alive:
+            session.resize(cols, rows)
+            return {"ok": True}
+        return {"ok": False}
+
+    def pty_stop(self) -> dict[str, Any]:
+        with self._pty_lock:
+            session = self._pty
+            self._pty = None
+        if session is not None:
+            with contextlib.suppress(Exception):
+                session.close()
+        return {"ok": True, "running": False}
 
     def run_terminal_command(
         self, cmd: str, *, approved: bool = False
