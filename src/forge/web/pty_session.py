@@ -128,8 +128,16 @@ class InteractivePTYSession:
                         break
                     self._append(str(data))
             else:
+                import select
+
                 fd = self._master_fd
                 while self.is_alive and fd is not None:
+                    try:
+                        ready, _, _ = select.select([fd], [], [], 0.1)
+                    except (OSError, ValueError):
+                        break
+                    if not ready:
+                        continue
                     try:
                         raw = os.read(fd, 4096)
                     except OSError:
@@ -185,14 +193,25 @@ class InteractivePTYSession:
             self._closed = True
             proc = self._proc
             fd = self._master_fd
+            reader = self._reader
             self._proc = None
             self._master_fd = None
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+            self._reader = None
         if proc is not None:
             with contextlib.suppress(Exception):
                 if hasattr(proc, "terminate"):
                     proc.terminate()
                 elif hasattr(proc, "close"):
                     proc.close()
+            if sys.platform != "win32":
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=0.3)
+                with contextlib.suppress(Exception):
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=0.5)
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=1.0)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
