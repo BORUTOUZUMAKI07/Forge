@@ -1,4 +1,4 @@
-name: Release Package & Smoke Test
+name: Release Package & GitHub Release
 
 on:
   push:
@@ -6,12 +6,12 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  build-and-smoke:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  build-python-dist:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,5 +24,83 @@ jobs:
         run: uv run python scripts/smoke_install.py
       - uses: actions/upload-artifact@v4
         with:
-          name: forge-dist-${{ matrix.os }}
+          name: forge-python-dist
           path: dist/*
+
+  build-desktop-binary:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset_name: forge-windows-x64.exe
+            is_windows: true
+          - os: ubuntu-latest
+            asset_name: forge-linux-x64.tar.gz
+            is_windows: false
+          - os: macos-latest
+            asset_name: forge-macos.tar.gz
+            is_windows: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Forge and PyInstaller
+        run: |
+          uv pip install --system ".[desktop]" pyinstaller
+      - name: Build standalone Forge binary (unsigned)
+        shell: bash
+        run: |
+          mkdir -p release_assets
+          pyinstaller \
+            --onefile \
+            --name forge \
+            --paths src \
+            --add-data "src/forge/web/static${{ matrix.is_windows && ';' || ':' }}forge/web/static" \
+            --collect-submodules forge \
+            --collect-all webview \
+            scripts/forge_launcher.py
+          if [ "${{ matrix.is_windows }}" = "true" ]; then
+            mv dist/forge.exe "release_assets/${{ matrix.asset_name }}"
+          else
+            tar -czf "release_assets/${{ matrix.asset_name }}" -C dist forge
+          fi
+          python -c "import hashlib, pathlib; p = pathlib.Path('release_assets/${{ matrix.asset_name }}'); pathlib.Path('release_assets/${{ matrix.asset_name }}.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n', encoding='utf-8')"
+      - name: Smoke-test binary --version
+        shell: bash
+        run: |
+          if [ "${{ matrix.is_windows }}" = "true" ]; then
+            "./release_assets/${{ matrix.asset_name }}" --version
+          else
+            ./dist/forge --version
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forge-bin-${{ matrix.os }}
+          path: release_assets/*
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-python-dist, build-desktop-binary]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+      - name: Collect release assets
+        run: |
+          mkdir -p publish
+          find all-artifacts -type f -exec cp {} publish/ \;
+          ls -la publish/
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            Local-first, verifiable coding agent and loopback Web/Desktop IDE.
+
+            **Note:** Standalone desktop binaries are currently **unsigned** (no paid Authenticode / Apple Developer ID cert configured). Verify SHA256 checksums or install from source via `uv tool install`.
+          files: publish/*

@@ -30,20 +30,20 @@
 
   <main>
     <section class="hero">
-      <div class="eyebrow"><span class="pulse-dot"></span>Open Source · 100% Free &amp; Local-First · Pure Python</div>
+      <div class="eyebrow"><span class="pulse-dot"></span>Open Source · 100% Free &amp; Local-First · MIT License</div>
       <h1>The coding agent that<br /><span>only ships verified code.</span></h1>
       <p class="subtitle">
         A local Web IDE, desktop window, and terminal agent running directly on your PC.
-        Approve plans before editing, inspect per-hunk diffs, verify with real tests, generate
-        Markdown Walkthroughs, and push to GitHub — with zero cloud lock-in.
+        Approve plans before editing, inspect per-hunk diffs, edit inline with <code>Ctrl+I</code>,
+        verify with real tests, generate Markdown Walkthroughs, and manage Git/GitHub — with zero cloud lock-in.
       </p>
       <div class="hero-cta">
-        <a class="btn primary" href="#install">Install Free on Your PC</a>
-        <a class="btn ghost" href="https://github.com/BORUTOUZUMAKI07/Forge/releases" target="_blank" rel="noreferrer">Releases</a>
+        <a class="btn primary" href="https://github.com/BORUTOUZUMAKI07/Forge/releases/latest" target="_blank" rel="noreferrer">Download Desktop Binary</a>
+        <a class="btn ghost" href="#install">Install via uv / Source</a>
       </div>
       <div class="hero-cmd">
         <span class="prompt">❯</span>
-        <code id="hero-install-cmd">uv tool install "git+https://github.com/BORUTOUZUMAKI07/Forge.git[tui]" &amp;&amp; forge web</code>
+        <code id="hero-install-cmd">uv tool install "forge-agent[tui] @ git+https://github.com/BORUTOUZUMAKI07/Forge.git" &amp;&amp; forge web</code>
         <button class="copy-btn" data-copy-target="hero-install-cmd">Copy</button>
       </div>
     </section>
@@ -158,12 +158,12 @@
           <button class="inst-tab" data-inst="vscode">VS Code Extension</button>
         </div>
         <div id="inst-win" class="inst-pane active">
-          <div class="code-row"><code id="c-win">uv tool install "git+https://github.com/BORUTOUZUMAKI07/Forge.git[tui]"
+          <div class="code-row"><code id="c-win">uv tool install "forge-agent[tui] @ git+https://github.com/BORUTOUZUMAKI07/Forge.git"
 forge doctor
 forge web</code><button class="copy-btn" data-copy-target="c-win">Copy</button></div>
         </div>
         <div id="inst-unix" class="inst-pane">
-          <div class="code-row"><code id="c-unix">uv tool install "git+https://github.com/BORUTOUZUMAKI07/Forge.git[tui]"
+          <div class="code-row"><code id="c-unix">uv tool install "forge-agent[tui] @ git+https://github.com/BORUTOUZUMAKI07/Forge.git"
 forge doctor
 forge desktop</code><button class="copy-btn" data-copy-target="c-unix">Copy</button></div>
         </div>
@@ -172,6 +172,11 @@ forge desktop</code><button class="copy-btn" data-copy-target="c-unix">Copy</but
 npx @vscode/vsce package
 code --install-extension forge-coding-agent-0.1.0.vsix</code><button class="copy-btn" data-copy-target="c-vsc">Copy</button></div>
         </div>
+        <p style="margin:12px 0 0;font-size:12px;color:#8e8e98">
+          Direct desktop binaries (Windows <code>forge-windows-x64.exe</code>, Linux, macOS) are published on
+          <a href="https://github.com/BORUTOUZUMAKI07/Forge/releases" target="_blank" rel="noreferrer" style="color:inherit">GitHub Releases</a>
+          with SHA256 checksums. Binaries are currently <strong>unsigned</strong> (verify checksums before running).
+        </p>
       </div>
     </section>
 
@@ -188,7 +193,7 @@ code --install-extension forge-coding-agent-0.1.0.vsix</code><button class="copy
   </main>
 
   <footer class="footer">
-    <span>MIT License · Built with 100% pure Python · Zero telemetry</span>
+    <span>MIT License · Python core with optional tree-sitter / NumPy / PTY extras · Zero telemetry</span>
     <a href="https://github.com/BORUTOUZUMAKI07/Forge" target="_blank" rel="noreferrer">github.com/BORUTOUZUMAKI07/Forge</a>
   </footer>
 

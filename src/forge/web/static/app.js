@@ -1129,6 +1129,86 @@
     const r = await api("/api/git/pr", { method: "POST", body: JSON.stringify({ title, body: "Created via Forge IDE.", approved: true }) });
     toast(r.data.ok ? "PR created" : (r.data.output || r.data.error));
   };
+  const refreshConflicts = async () => {
+    const { ok, data } = await api("/api/git/conflicts");
+    const box = $("git-conflicts-box");
+    const list = $("git-conflicts-list");
+    const files = ok ? data.files || [] : [];
+    box.classList.toggle("hidden", !files.length);
+    list.innerHTML = "";
+    files.forEach((fp) => {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.justifyContent = "space-between";
+      row.innerHTML = `<span class="mono" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis">${Render.esc(fp)}</span><span class="row" style="gap:2px"><button class="btn sm ghost" data-strat="ours">Ours</button><button class="btn sm ghost" data-strat="theirs">Theirs</button></span>`;
+      row.querySelectorAll("button").forEach((btn) => {
+        btn.onclick = async () => {
+          const strat = btn.dataset.strat;
+          if (!confirm(`Resolve conflict in ${fp} using "${strat}"?`)) return;
+          const res = await api("/api/git/conflict/resolve", { method: "POST", body: JSON.stringify({ path: fp, strategy: strat, approved: true }) });
+          toast(res.data.output || res.data.error || "Updated");
+          fileCache.delete(fp);
+          refreshConflicts(); refreshGit(); refreshDiff();
+        };
+      });
+      list.appendChild(row);
+    });
+  };
+  $("btn-git-fetch").onclick = async () => {
+    const r = await api("/api/git/fetch", { method: "POST" });
+    toast(r.data.ok ? (r.data.output || "Fetched") : (r.data.output || r.data.error));
+    refreshGit();
+  };
+  $("btn-git-pull").onclick = async () => {
+    const r = await api("/api/git/pull", { method: "POST", body: JSON.stringify({ ff_only: true }) });
+    toast(r.data.ok ? (r.data.output || "Pulled") : (r.data.output || r.data.error));
+    fileCache.clear();
+    refreshGit(); refreshDiff(); refreshConflicts();
+  };
+  $("btn-git-stash").onclick = async () => {
+    const r = await api("/api/git/stash", { method: "POST", body: JSON.stringify({ action: "push", message: "forge-ide" }) });
+    toast(r.data.ok ? (r.data.output || "Stashed") : (r.data.output || r.data.error));
+    fileCache.clear();
+    refreshGit(); refreshDiff();
+  };
+  $("btn-git-pop").onclick = async () => {
+    const r = await api("/api/git/stash", { method: "POST", body: JSON.stringify({ action: "pop" }) });
+    toast(r.data.ok ? (r.data.output || "Stash popped") : (r.data.output || r.data.error));
+    fileCache.clear();
+    refreshGit(); refreshDiff(); refreshConflicts();
+  };
+  $("btn-git-clone").onclick = async () => {
+    const url = $("clone-url").value.trim();
+    if (!url) return toast("Enter a GitHub https:// or git@ URL.");
+    const r = await api("/api/git/clone", { method: "POST", body: JSON.stringify({ url }) });
+    toast(r.data.ok ? r.data.output : (r.data.error || r.data.output));
+    if (r.data.ok) $("clone-url").value = "";
+  };
+  const loadGitHubItems = async (kind) => {
+    const box = $("gh-items-list");
+    box.classList.remove("hidden");
+    box.innerHTML = `<div class="faint" style="font-size:11px">Loading ${Render.esc(kind)}…</div>`;
+    const { ok, data } = await api(`/api/github/list?kind=${encodeURIComponent(kind)}`);
+    if (!ok || !data.ok) {
+      box.innerHTML = `<div class="muted" style="font-size:11px">${Render.esc((data && data.error) || "gh unavailable")}</div>`;
+      return;
+    }
+    const items = data.items || [];
+    if (!items.length) {
+      box.innerHTML = `<div class="faint" style="font-size:11px">No ${Render.esc(kind)} found.</div>`;
+      return;
+    }
+    box.innerHTML = items.map((it) => {
+      const label = kind === "runs"
+        ? `${it.conclusion || it.status || "?"} · ${it.displayTitle || it.workflowName || "run"}`
+        : `#${Number(it.number || 0)} ${it.title || ""}`;
+      const href = String(it.url || "").startsWith("https://") ? Render.esc(it.url) : "#";
+      return `<a href="${href}" target="_blank" rel="noreferrer" class="search-hit" style="text-decoration:none"><span class="sh-txt">${Render.esc(label)}</span></a>`;
+    }).join("");
+  };
+  $("btn-gh-prs").onclick = () => loadGitHubItems("prs");
+  $("btn-gh-issues").onclick = () => loadGitHubItems("issues");
+  $("btn-gh-runs").onclick = () => loadGitHubItems("runs");
 
   $("btn-run-parallel").onclick = async () => {
     const lines = $("parallel-input").value.split("\n").map((s) => s.trim()).filter(Boolean);
@@ -1218,10 +1298,11 @@
     if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "p")) { e.preventDefault(); openPalette(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") { e.preventDefault(); $("btn-toggle-side").click(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "e" && getActiveFilePath()) { e.preventDefault(); $("btn-edit-mode").click(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "i" && getActiveFilePath()) { e.preventDefault(); if (ideCtrl) ideCtrl.openInlineEdit(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && editMode) { e.preventDefault(); saveActiveFile(); }
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); switchSide("search"); $("search-input").focus(); }
     if ((e.ctrlKey || e.metaKey) && e.key === "`") { e.preventDefault(); $("btn-terminal").click(); }
-    if (e.key === "Escape") { $("palette-modal").classList.add("hidden"); $("settings-modal").classList.add("hidden"); $("rename-modal").classList.add("hidden"); closePopover(); }
+    if (e.key === "Escape") { $("palette-modal").classList.add("hidden"); $("settings-modal").classList.add("hidden"); $("rename-modal").classList.add("hidden"); $("inline-edit-modal").classList.add("hidden"); closePopover(); }
   });
 
   // Boot
@@ -1236,6 +1317,7 @@
   loadStatus();
   loadFiles();
   refreshGit();
+  refreshConflicts();
   refreshDiff();
   refreshParallelStatus();
   connectSSE();

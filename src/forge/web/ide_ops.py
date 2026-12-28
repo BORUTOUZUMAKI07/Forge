@@ -272,3 +272,106 @@ def ide_inline_complete(
     finally:
         if owns_gateway:
             gw.close()
+
+
+def ide_file_outline(repo_root: Path, rel_path: str) -> dict[str, Any]:
+    """Return structured symbol outline (classes/functions/methods) for one repo file."""
+    norm = rel_path.replace("\\", "/").strip()
+    if not norm:
+        return {"ok": False, "error": "path is required", "symbols": []}
+    if is_sensitive_read_path(norm):
+        return {"ok": False, "error": "Sensitive file access blocked.", "symbols": []}
+    from forge.lsp.client import get_symbols_with_fallback
+
+    data = get_symbols_with_fallback(repo_root, norm)
+    return {"ok": True, **data}
+
+
+def ide_edit_selection(
+    repo_root: Path,
+    *,
+    rel_path: str,
+    selection: str,
+    instruction: str,
+    before: str = "",
+    after: str = "",
+    gateway: Any = None,
+) -> dict[str, Any]:
+    """Generate a preview-only inline edit (Cursor `Ctrl+I` style) without modifying disk."""
+    import difflib
+
+    if rel_path and is_sensitive_read_path(rel_path):
+        return {"ok": False, "error": "Refusing inline edit on sensitive file."}
+    if not selection.strip():
+        return {"ok": False, "error": "Select code in the editor first."}
+    if not instruction.strip():
+        return {"ok": False, "error": "Enter an edit instruction."}
+    if len(selection) > 24_000:
+        return {"ok": False, "error": "Selection is too large (max 24,000 characters)."}
+    owns_gateway = gateway is None
+    if owns_gateway:
+        cfg = load_config(repo_root=repo_root)
+        gw = build_gateway(cfg)
+    else:
+        gw = gateway
+    try:
+        if not gw.configured_providers():
+            return {"ok": False, "error": "No LLM provider configured."}
+        safe_before = redact_text(before[-1000:])
+        safe_sel = redact_text(selection)
+        safe_after = redact_text(after[:1000:])
+        safe_inst = redact_text(instruction.strip()[:1000])
+        prompt = (
+            f"File: {rel_path}\n"
+            f"Instruction: {safe_inst}\n\n"
+            "Context before selection:\n"
+            f"{safe_before}\n\n"
+            "Replace ONLY the selected code below. Output ONLY the replacement code "
+            "(no markdown fences, no commentary, preserve indentation):\n"
+            f"{safe_sel}\n\n"
+            "Context after selection:\n"
+            f"{safe_after}"
+        )
+        resp = gw.complete(
+            [
+                Message(
+                    role="system",
+                    content=(
+                        "You are a precise inline code editor. Return ONLY the exact replacement "
+                        "code for the selected block with no markdown fences or explanations."
+                    ),
+                ),
+                Message(role="user", content=prompt),
+            ],
+            fast=False,
+            temperature=0.1,
+            max_tokens=1600,
+            timeout_seconds=25.0,
+        )
+        proposed = _FENCE_RE.sub("", resp.text.strip("\r\n"))
+        if proposed.startswith("```"):
+            lines = proposed.splitlines()
+            proposed = "\n".join(lines[1:])
+        if not proposed:
+            return {"ok": False, "error": "Model returned an empty replacement."}
+        diff_lines = list(
+            difflib.unified_diff(
+                selection.splitlines(keepends=True),
+                proposed.splitlines(keepends=True),
+                fromfile=f"a/{rel_path or 'selection'}",
+                tofile=f"b/{rel_path or 'selection'}",
+            )
+        )
+        return {
+            "ok": True,
+            "original": selection,
+            "proposed": proposed,
+            "diff": redact_text("".join(diff_lines)),
+            "provider": resp.provider,
+            "model": resp.model,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": redact_text(str(exc)[:240])}
+    finally:
+        if owns_gateway:
+            gw.close()

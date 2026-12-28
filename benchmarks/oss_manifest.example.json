@@ -1,0 +1,12 @@
+{
+  "description": "Template manifest for large-scale local OSS benchmarks (100+ tasks). Replace entries with real pinned commits and run: python scripts/eval_oss.py --manifest benchmarks/oss_manifest.example.json --dry-run",
+  "tasks": [
+    {
+      "id": "example_pytest_repo_task",
+      "repo_url": "https://github.com/BORUTOUZUMAKI07/Forge.git",
+      "commit": "",
+      "task": "Verify the test suite passes without modifying behavior.",
+      "verify_command": "python -m pytest -q"
+    }
+  ]
+}

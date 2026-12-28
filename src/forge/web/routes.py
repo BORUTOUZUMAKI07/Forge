@@ -23,10 +23,17 @@ from forge.web.fs_utils import list_repo_tree, read_safe_env_status, update_loca
 from forge.web.fs_utils import write_preserving_eol_and_bom as write_file_safe
 from forge.web.git_ops import (
     gh_create_pr,
+    gh_list_items,
     git_checkout_branch,
+    git_clone_repo,
     git_commit,
+    git_conflicts,
+    git_fetch,
+    git_pull,
     git_push,
+    git_resolve_conflict,
     git_stage,
+    git_stash,
     git_status_summary,
 )
 from forge.web.ide_ops import check_providers_status
@@ -135,6 +142,13 @@ def dispatch_api_get(ws: WorkbenchState, path: str, query: dict[str, list[str]])
         return HTTPStatus.OK, {"session_id": sid, "events": events}
     if path == "/api/git/status":
         return HTTPStatus.OK, git_status_summary(repo)
+    if path == "/api/git/conflicts":
+        return HTTPStatus.OK, git_conflicts(repo)
+    if path == "/api/git/stash":
+        return HTTPStatus.OK, git_stash(repo, action="list")
+    if path == "/api/github/list":
+        kind = (query.get("kind", ["prs"])[0] or "prs").strip()
+        return HTTPStatus.OK, gh_list_items(repo, kind=kind)
     if path == "/api/git/diff":
         staged = query.get("staged", ["0"])[0] in {"1", "true", "yes"}
         hunks, raw_diff = ws.refresh_hunks(staged=staged)
@@ -163,6 +177,14 @@ def dispatch_api_get(ws: WorkbenchState, path: str, query: dict[str, list[str]])
     if path == "/api/ide/references":
         sym = (query.get("name", [""])[0] or "").strip()
         return HTTPStatus.OK, ws.ide_references(sym)
+    if path == "/api/ide/outline":
+        rel = (query.get("path", [""])[0] or "").strip()
+        try:
+            resolved = ws.jail.resolve(rel, must_exist=True)
+            norm_rel = ws.jail.relative(resolved)
+        except ForgeError as exc:
+            return HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc), "symbols": []}
+        return HTTPStatus.OK, ws.ide_outline(norm_rel)
     if path == "/api/pty/status":
         return HTTPStatus.OK, ws.pty_status()
     if path == "/api/pty/read":
@@ -276,6 +298,47 @@ def dispatch_api_post(ws: WorkbenchState, path: str, body: dict[str, Any]) -> tu
             body=str(body.get("body") or ""),
             approved=bool(body.get("approved", False)),
         )
+    if path == "/api/git/fetch":
+        return HTTPStatus.OK, git_fetch(repo)
+    if path == "/api/git/pull":
+        res = git_pull(
+            repo,
+            ff_only=bool(body.get("ff_only", True)),
+            approved=bool(body.get("approved", False)),
+        )
+        return (HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST), res
+    if path == "/api/git/stash":
+        res = git_stash(
+            repo,
+            action=str(body.get("action") or "list"),
+            message=str(body.get("message") or ""),
+        )
+        return (HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST), res
+    if path == "/api/git/conflict/resolve":
+        res = git_resolve_conflict(
+            repo,
+            str(body.get("path") or ""),
+            strategy=str(body.get("strategy") or ""),
+            approved=bool(body.get("approved", False)),
+        )
+        return (HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST), res
+    if path == "/api/git/clone":
+        res = git_clone_repo(
+            str(body.get("url") or ""),
+            parent_dir=repo.parent,
+            folder_name=str(body.get("folder") or ""),
+        )
+        return (HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST), res
+    if path == "/api/ide/edit-selection":
+        rel = str(body.get("path") or "").strip()
+        res = ws.ide_edit_selection(
+            rel_path=rel,
+            selection=str(body.get("selection") or ""),
+            instruction=str(body.get("instruction") or ""),
+            before=str(body.get("before") or ""),
+            after=str(body.get("after") or ""),
+        )
+        return (HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST), res
     if path == "/api/rules":
         target = str(body.get("target") or "memory_md")
         content = str(body.get("content") or "")

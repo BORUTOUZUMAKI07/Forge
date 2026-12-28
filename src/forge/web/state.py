@@ -24,7 +24,14 @@ from forge.types import FinalVerdict, RunMode
 from forge.web.events import EventHub, InteractiveApprovalBridge
 from forge.web.fs_utils import _IGNORED_TREE_DIRS, strip_ansi
 from forge.web.git_ops import DiffHunk, apply_single_hunk, get_structured_diff_hunks
-from forge.web.ide_ops import ide_definition, ide_inline_complete, ide_references, ide_rename
+from forge.web.ide_ops import (
+    ide_definition,
+    ide_edit_selection,
+    ide_file_outline,
+    ide_inline_complete,
+    ide_references,
+    ide_rename,
+)
 from forge.web.pty_session import InteractivePTYSession, is_pty_available
 
 _MAX_CHAT_TURNS = 8
@@ -234,6 +241,41 @@ class WorkbenchState:
                 rel_path=rel_path,
                 prefix=prefix,
                 suffix=suffix,
+                gateway=self._inline_gw,
+            )
+
+    def ide_outline(self, rel_path: str) -> dict[str, Any]:
+        return ide_file_outline(self.repo_root, rel_path)
+
+    def ide_edit_selection(
+        self,
+        *,
+        rel_path: str,
+        selection: str,
+        instruction: str,
+        before: str = "",
+        after: str = "",
+    ) -> dict[str, Any]:
+        from forge.safety.path_policy import is_sensitive_read_path
+
+        if rel_path and is_sensitive_read_path(rel_path):
+            return {"ok": False, "error": "Refusing inline edit on sensitive file."}
+        with self._gw_lock:
+            sig = self._env_signature()
+            if self._inline_gw is None or sig != self._inline_env_sig:
+                if self._inline_gw is not None:
+                    with contextlib.suppress(Exception):
+                        self._inline_gw.close()
+                cfg = load_config(repo_root=self.repo_root)
+                self._inline_gw = build_gateway(cfg)
+                self._inline_env_sig = sig
+            return ide_edit_selection(
+                self.repo_root,
+                rel_path=rel_path,
+                selection=selection,
+                instruction=instruction,
+                before=before,
+                after=after,
                 gateway=self._inline_gw,
             )
 

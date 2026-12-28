@@ -17,6 +17,82 @@
     let aiCompleteTimer = null;
     let aiCompleteSeq = 0;
     let renameTargetSym = "";
+    let inlineRange = null; // {from, to, text, before, after, path}
+    let inlineProposed = "";
+
+    function getSelectionRange() {
+      const rel = getActiveFilePath();
+      if (!rel) return null;
+      if (cmEditor && cmEditor.view) {
+        const st = cmEditor.view.state;
+        const sel = st.selection.main;
+        const docStr = st.doc.toString();
+        const from = sel.from;
+        const to = sel.to;
+        if (from === to) return null;
+        return {
+          path: rel,
+          from,
+          to,
+          text: st.doc.sliceString(from, to),
+          before: docStr.slice(Math.max(0, from - 1000), from),
+          after: docStr.slice(to, Math.min(docStr.length, to + 1000)),
+        };
+      }
+      const ed = $("code-editor");
+      if (!ed || ed.selectionStart === ed.selectionEnd) return null;
+      const from = ed.selectionStart;
+      const to = ed.selectionEnd;
+      const docStr = ed.value;
+      return {
+        path: rel,
+        from,
+        to,
+        text: docStr.slice(from, to),
+        before: docStr.slice(Math.max(0, from - 1000), from),
+        after: docStr.slice(to, Math.min(docStr.length, to + 1000)),
+      };
+    }
+
+    async function showOutline() {
+      const rel = getActiveFilePath();
+      if (!rel) return toast("Open a file first.");
+      const strip = $("diag-strip");
+      const { ok, data } = await api(`/api/ide/outline?path=${encodeURIComponent(rel)}`);
+      strip.classList.remove("hidden");
+      const syms = ok ? data.symbols || [] : [];
+      if (!ok || !syms.length) {
+        strip.innerHTML = `<div class="diag-row"><span class="diag-tag">SYM</span><span>${Render.esc(ok ? "No symbols found in " + rel : data.error || "Outline failed")}</span></div>`;
+        return;
+      }
+      strip.innerHTML = syms
+        .slice(0, 50)
+        .map(
+          (s) =>
+            `<div class="diag-row ref-row" data-out-line="${Number(s.line || 1)}">` +
+            `<span class="diag-tag" style="color:var(--accent)">${Render.esc((s.kind || "sym").toUpperCase())}</span>` +
+            `<span class="mono">${Render.esc(s.qualname || s.name)}</span>` +
+            `<span class="faint" style="margin-left:auto">L${Number(s.line || 1)}</span>` +
+            `</div>`
+        )
+        .join("");
+      strip.querySelectorAll("[data-out-line]").forEach((row) => {
+        row.onclick = () => onJumpToFileLine(rel, Number(row.dataset.outLine || 1), 0);
+      });
+    }
+
+    function openInlineEdit() {
+      const range = getSelectionRange();
+      if (!range) return toast("Select code in Edit mode first (Ctrl+E).");
+      inlineRange = range;
+      inlineProposed = "";
+      $("inline-edit-meta").textContent = `${range.path} · ${range.text.length} chars selected`;
+      $("inline-edit-prompt").value = "";
+      $("inline-edit-preview").textContent = "Describe the change and click Preview Diff.";
+      $("btn-inline-edit-apply").disabled = true;
+      $("inline-edit-modal").classList.remove("hidden");
+      $("inline-edit-prompt").focus();
+    }
 
     async function jumpToDefinition(sym) {
       const cur = getActiveFilePath();
@@ -140,6 +216,59 @@
         .join("");
     }
 
+    $("btn-outline").onclick = () => showOutline();
+    $("btn-inline-edit").onclick = () => openInlineEdit();
+    $("btn-close-inline-edit").onclick = () => $("inline-edit-modal").classList.add("hidden");
+    $("inline-edit-modal").onclick = (e) => {
+      if (e.target.id === "inline-edit-modal") $("inline-edit-modal").classList.add("hidden");
+    };
+    $("btn-inline-edit-preview").onclick = async () => {
+      if (!inlineRange) return;
+      const instruction = $("inline-edit-prompt").value.trim();
+      if (!instruction) return toast("Enter an edit instruction.");
+      const btn = $("btn-inline-edit-preview");
+      btn.disabled = true;
+      $("inline-edit-preview").textContent = "Generating preview…";
+      try {
+        const { ok, data } = await api("/api/ide/edit-selection", {
+          method: "POST",
+          body: JSON.stringify({
+            path: inlineRange.path,
+            selection: inlineRange.text,
+            instruction,
+            before: inlineRange.before,
+            after: inlineRange.after,
+          }),
+        });
+        if (!ok || !data.ok) {
+          inlineProposed = "";
+          $("inline-edit-preview").textContent = data.error || "Inline edit failed.";
+          $("btn-inline-edit-apply").disabled = true;
+          return;
+        }
+        inlineProposed = data.proposed || "";
+        $("inline-edit-preview").textContent =
+          data.diff || "(no textual difference returned)";
+        $("btn-inline-edit-apply").disabled = !inlineProposed;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    $("btn-inline-edit-apply").onclick = () => {
+      if (!inlineRange || !inlineProposed) return;
+      if (cmEditor && cmEditor.view) {
+        cmEditor.view.dispatch({
+          changes: { from: inlineRange.from, to: inlineRange.to, insert: inlineProposed },
+        });
+      } else {
+        const ed = $("code-editor");
+        ed.value =
+          ed.value.slice(0, inlineRange.from) + inlineProposed + ed.value.slice(inlineRange.to);
+      }
+      onFileDirty(inlineRange.path);
+      $("inline-edit-modal").classList.add("hidden");
+      toast("Applied inline edit (press Ctrl+S to save)");
+    };
     $("btn-check-diags").onclick = () => {
       const rel = getActiveFilePath();
       if (!rel) return toast("Open a file first.");
@@ -211,6 +340,8 @@
     return {
       ensureCM6,
       runDiagnostics,
+      openInlineEdit,
+      showOutline,
       getValue() {
         return cmEditor ? cmEditor.getValue() : $("code-editor").value;
       },

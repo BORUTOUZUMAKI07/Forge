@@ -368,6 +368,135 @@ def _split_safe_pipeline(command: str, env: dict[str, str]) -> list[list[str]] |
     return stages
 
 
+def _parse_safe_redirection(
+    command: str, *, cwd: str, env: dict[str, str]
+) -> tuple[list[str], Path | None, str, bool] | None:
+    """Parse simple single-command trailing `2>&1` and `>`/`>>` redirection for `shell=False`.
+
+    Returns `(argv, out_path, mode, merge_stderr)` or `None` if unsupported/unsafe.
+    Only permits output targets strictly inside `cwd` and not blocked by path policy.
+    """
+    import re
+
+    from forge.safety.path_policy import is_protected_write_path, is_sensitive_read_path
+
+    stripped = command.strip()
+    if not stripped or any(
+        op in stripped for op in ("&&", "||", ";", "|", "<", "`", "$", "%", "^", "\n", "\r")
+    ):
+        return None
+    if "2>&1" not in stripped and ">" not in stripped:
+        return None
+    merge_stderr = False
+    work = stripped
+    m_merge = re.search(r"\s+2>&1\s*$", work)
+    if m_merge:
+        merge_stderr = True
+        work = work[: m_merge.start()].strip()
+    out_path: Path | None = None
+    out_mode = "w"
+    if ">" in work:
+        # Reject complex multi-redirects or fd-specific redirects (e.g. `2>`) here.
+        if (
+            re.search(r"\d>", work)
+            or work.count(">>") > 1
+            or (">>" not in work and work.count(">") > 1)
+        ):
+            return None
+        sep = ">>" if ">>" in work else ">"
+        cmd_part, target_part = work.rsplit(sep, 1)
+        target_raw = target_part.strip()
+        if not cmd_part.strip() or not target_raw:
+            return None
+        try:
+            target_tokens = shlex.split(target_raw, posix=(os.name != "nt"))
+        except ValueError:
+            return None
+        if len(target_tokens) != 1:
+            return None
+        rel_target = _strip_outer_quotes(target_tokens[0])
+        base = Path(cwd).resolve()
+        candidate = (base / rel_target).resolve()
+        try:
+            rel_posix = candidate.relative_to(base).as_posix()
+        except ValueError:
+            return None
+        if is_sensitive_read_path(rel_posix):
+            return None
+        blocked, _ = is_protected_write_path(rel_posix)
+        if blocked:
+            return None
+        out_path = candidate
+        out_mode = "a" if sep == ">>" else "w"
+        work = cmd_part.strip()
+    if not merge_stderr and out_path is None:
+        return None
+    argv = _can_run_without_shell(work, env)
+    if argv is None:
+        return None
+    return argv, out_path, out_mode, merge_stderr
+
+
+def _exec_safe_redirected(
+    argv: list[str],
+    *,
+    out_path: Path | None,
+    out_mode: str,
+    merge_stderr: bool,
+    cwd: str,
+    sub_env: dict[str, str],
+    timeout_seconds: float,
+) -> tuple[int, str, str, bool]:
+    """Run a single `shell=False` command with safe stdout redirection / `2>&1` merging."""
+    kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    timed_out = False
+    out_fh: Any = None
+    try:
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_fh = out_path.open(out_mode, encoding="utf-8", errors="replace")
+        stdout_target: Any = out_fh if out_fh is not None else subprocess.PIPE
+        stderr_target: Any = subprocess.STDOUT if merge_stderr else subprocess.PIPE
+        with WindowsJobObject() as job:
+            proc = subprocess.Popen(  # nosec B602
+                argv,
+                shell=False,
+                cwd=cwd,
+                env=sub_env,
+                stdout=stdout_target,
+                stderr=stderr_target,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **kwargs,
+            )
+            job.assign_pid(proc.pid)
+            try:
+                stdout_val, stderr_val = proc.communicate(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                job.terminate()
+                _kill_process_tree(proc.pid)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.kill()
+                try:
+                    stdout_val, stderr_val = proc.communicate(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    stdout_val, stderr_val = "", ""
+            return (
+                proc.returncode if proc.returncode is not None else -1,
+                stdout_val or "",
+                stderr_val or "",
+                timed_out,
+            )
+    finally:
+        if out_fh is not None:
+            with contextlib.suppress(OSError):
+                out_fh.close()
+
+
 def _exec_safe_pipeline(
     stages: list[list[str]],
     *,
@@ -582,7 +711,23 @@ def run_subprocess_command(
     )
     safe_chain = _split_safe_command_chain(command, sub_env)
     safe_pipe = None if safe_chain is not None else _split_safe_pipeline(command, sub_env)
-    if safe_pipe is not None:
+    safe_redir = (
+        None
+        if (safe_chain is not None or safe_pipe is not None)
+        else _parse_safe_redirection(command, cwd=cwd, env=sub_env)
+    )
+    if safe_redir is not None:
+        r_argv, r_out, r_mode, r_merge = safe_redir
+        exit_code, stdout, stderr, timed_out = _exec_safe_redirected(
+            r_argv,
+            out_path=r_out,
+            out_mode=r_mode,
+            merge_stderr=r_merge,
+            cwd=cwd,
+            sub_env=sub_env,
+            timeout_seconds=timeout_seconds,
+        )
+    elif safe_pipe is not None:
         exit_code, stdout, stderr, timed_out = _exec_safe_pipeline(
             safe_pipe,
             cwd=cwd,
