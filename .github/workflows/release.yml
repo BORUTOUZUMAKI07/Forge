@@ -69,13 +69,13 @@ jobs:
             tar -czf "release_assets/${{ matrix.asset_name }}" -C dist forge
           fi
           python -c "import hashlib, pathlib; p = pathlib.Path('release_assets/${{ matrix.asset_name }}'); pathlib.Path('release_assets/${{ matrix.asset_name }}.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n', encoding='utf-8')"
-      - name: Smoke-test binary --version
+      - name: Smoke-test binary version
         shell: bash
         run: |
           if [ "${{ matrix.is_windows }}" = "true" ]; then
-            "./release_assets/${{ matrix.asset_name }}" --version
+            "./release_assets/${{ matrix.asset_name }}" version
           else
-            ./dist/forge --version
+            ./dist/forge version
           fi
       - uses: actions/upload-artifact@v4
         with:

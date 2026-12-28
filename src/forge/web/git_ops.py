@@ -132,7 +132,10 @@ def gh_create_pr(
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=build_sanitized_env(cwd=repo_root),
+            env=build_sanitized_env(
+                allow_keys=("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"),
+                cwd=repo_root,
+            ),
             timeout=45.0,
             check=False,
         )
@@ -585,7 +588,10 @@ def gh_list_items(repo_root: Path, *, kind: str = "prs", limit: int = 12) -> dic
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=build_sanitized_env(cwd=repo_root),
+            env=build_sanitized_env(
+                allow_keys=("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"),
+                cwd=repo_root,
+            ),
             timeout=20.0,
             check=False,
         )
